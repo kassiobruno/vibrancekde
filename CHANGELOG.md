@@ -1,5 +1,12 @@
 # Changelog
 
+## Não lançado
+
+- **Correção:** se o programa fosse encerrado de forma brusca (queda, `kill`) exatamente entre
+  alterar a "intensidade de cor" do monitor e gravar o valor original em disco, o próximo início
+  não sabia qual era o valor do usuário e tratava o nosso como se fosse dele. O original agora
+  é gravado em disco antes de alterar o monitor.
+
 ## 0.1.3
 
 - **HDR:** com o HDR do KDE ligado a saturação não funcionava, porque o KWin ignora o perfil ICC do

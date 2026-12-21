@@ -347,9 +347,13 @@ def main():
 
         print("== queda do app com a intensidade de cor aplicada (HDR)")
         set_display(hdr=True, wcg=True)
+        # kscreen-doctor lento: o monitor muda, mas o comando demora a retornar. O app morre
+        # nessa janela, ANTES de terminar a aplicação (pior caso para guardar o original).
+        open(os.path.join(FAKE_DIR, "delay"), "w").write("1.5")
         window("cs2")
-        wait_for(lambda: gamut_active(state()["DP-1"]), 10)
+        check(wait_for(lambda: gamut_active(state()["DP-1"]), 10), "o monitor foi alterado (comando ainda em curso)")
         daemon.kill(); daemon.wait()                   # morreu sem restaurar
+        os.remove(os.path.join(FAKE_DIR, "delay"))
         check(gamut_active(state()["DP-1"]), "pré-condição: intensidade de cor ficou alterada")
         daemon = subprocess.Popen([BIN, "--minimized"], env=env, stdout=log, stderr=subprocess.STDOUT)
         check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 15),

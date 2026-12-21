@@ -422,7 +422,20 @@ impl Engine {
         }
 
         if !args.is_empty() {
-            kscreen::apply(args).await?;
+            // Write-ahead: o original vai para o disco ANTES de alterarmos o monitor. Se o
+            // programa morrer entre a alteração e o fim desta função, o próximo início ainda
+            // sabe qual era o valor do usuário (senão leria o nosso valor como se fosse dele).
+            let upcoming: HashMap<String, ColorState> = pending
+                .iter()
+                .filter(|(_, p)| p.level.is_some_and(|l| l > LEVEL_NEUTRAL))
+                .map(|(n, p)| (n.clone(), p.original.clone()))
+                .collect();
+            self.persist_originals_with(&upcoming);
+            if let Err(e) = kscreen::apply(args).await {
+                // nada foi alterado: regrava só o que realmente está aplicado
+                self.persist_originals();
+                return Err(e);
+            }
         }
 
         for (name, p) in pending {
@@ -473,13 +486,22 @@ impl Engine {
     }
 
     fn persist_originals(&self) {
+        self.persist_originals_with(&HashMap::new());
+    }
+
+    /// Grava os estados originais dos monitores alterados, mais os de `extra` (monitores
+    /// que estão prestes a ser alterados).
+    fn persist_originals_with(&self, extra: &HashMap<String, ColorState>) {
         let file = state_file();
-        let active: HashMap<&String, &ColorState> = self
+        let mut active: HashMap<&String, &ColorState> = self
             .touched
             .iter()
             .filter(|(_, t)| t.level != LEVEL_NEUTRAL || t.via.is_some())
             .map(|(n, t)| (n, &t.original))
             .collect();
+        for (n, c) in extra {
+            active.insert(n, c);
+        }
         if active.is_empty() {
             let _ = std::fs::remove_file(&file);
             return;

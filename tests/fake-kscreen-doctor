@@ -150,6 +150,12 @@ def main():
             print(f"subcomando desconhecido: {a}", file=sys.stderr)
             return 8
     save(st)
+    # Simula um kscreen-doctor lento DEPOIS de gravar: o monitor já mudou, mas o comando
+    # ainda não retornou. Alarga a janela em que uma queda do app deixa o monitor alterado.
+    delay_file = os.path.join(D, "delay")
+    if os.path.exists(delay_file):
+        import time
+        time.sleep(float(open(delay_file).read().strip() or 0))
     return 0
 
 
