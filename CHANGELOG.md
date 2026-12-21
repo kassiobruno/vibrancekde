@@ -1,6 +1,6 @@
 # Changelog
 
-## Não lançado
+## 0.1.5
 
 - **Nova escala da barra: 0% é o padrão do monitor e 100% é o máximo.** Antes 50% era o "normal"
   (herança do vibranceGUI) e a metade de baixo da barra não existia. A escala é linear:
