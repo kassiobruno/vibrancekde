@@ -8,10 +8,13 @@ use std::path::PathBuf;
 
 /// Nível neutro (sem alteração), como o "50%" do vibranceGUI.
 pub const LEVEL_NEUTRAL: u8 = 50;
-/// Nível máximo (2x de saturação), como o "100%" do vibranceGUI.
-pub const LEVEL_MAX: u8 = 100;
+/// Nível máximo (4x de saturação). O vibranceGUI parava em 100% (2x); acima disso as cores
+/// já saturadas cortam rápido, mas há quem queira o efeito mais forte.
+pub const LEVEL_MAX: u8 = 200;
+/// Nível a partir do qual o HDR (intensidade de cor do KDE, limitada a 100%) já está no máximo.
+pub const LEVEL_HDR_FULL: u8 = 100;
 
-/// Converte o nível do slider (50..=100) em fator de saturação (1.0..=2.0).
+/// Converte o nível do slider (50..=200) em fator de saturação (1.0..=4.0).
 pub fn level_to_factor(level: u8) -> f64 {
     f64::from(level.clamp(LEVEL_NEUTRAL, LEVEL_MAX)) / f64::from(LEVEL_NEUTRAL)
 }
@@ -36,7 +39,7 @@ pub struct AppProfile {
     pub name: String,
     /// Nome do processo (sem `.exe`, sem diferenciar maiúsculas) ou classe da janela.
     pub process: String,
-    /// Nível de vibrance dentro do jogo (50..=100).
+    /// Nível de vibrance dentro do jogo (50..=200).
     #[serde(default = "default_ingame_level")]
     pub level: u8,
     /// Trocar a resolução do monitor enquanto o jogo estiver em foco.
@@ -150,6 +153,9 @@ mod tests {
         assert!((level_to_factor(50) - 1.0).abs() < 1e-9);
         assert!((level_to_factor(75) - 1.5).abs() < 1e-9);
         assert!((level_to_factor(100) - 2.0).abs() < 1e-9);
+        assert!((level_to_factor(150) - 3.0).abs() < 1e-9);
+        assert!((level_to_factor(200) - 4.0).abs() < 1e-9);
+        assert!((level_to_factor(250) - 4.0).abs() < 1e-9); // acima do máximo é limitado
         assert!((level_to_factor(0) - 1.0).abs() < 1e-9);
     }
 
@@ -175,6 +181,17 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
         assert_eq!(back.find_profile(&["CS2".to_string()]).unwrap().level, 80);
+    }
+
+    #[test]
+    fn levels_up_to_200_are_kept_and_larger_are_limited() {
+        let mut cfg: Config = toml::from_str(
+            "windows_level = 180\n[[apps]]\nname = \"a\"\nprocess = \"a\"\nlevel = 250\n",
+        )
+        .unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.windows_level, 180);
+        assert_eq!(cfg.apps[0].level, 200);
     }
 
     #[test]

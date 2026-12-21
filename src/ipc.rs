@@ -3,6 +3,7 @@
 //! * O script do KWin chama `WindowActivated` / `WindowList`.
 //! * A GUI usa `Status`, `ListWindows`, `Reload`, `Preview` etc.
 
+use crate::config::LEVEL_MAX;
 use crate::engine::{Event, Status};
 use crate::procinfo::WindowInfo;
 use std::sync::Arc;
@@ -51,9 +52,9 @@ impl Service {
         let _ = self.tx.send(Event::Reload);
     }
 
-    /// Pré-visualiza um nível (50..=100); valor negativo encerra a pré-visualização.
+    /// Pré-visualiza um nível (50..=200); valor negativo encerra a pré-visualização.
     fn preview(&self, level: i32) {
-        let ev = if level < 0 { None } else { Some(level.clamp(0, 100) as u8) };
+        let ev = if level < 0 { None } else { Some(level.clamp(0, i32::from(LEVEL_MAX)) as u8) };
         let _ = self.tx.send(Event::Preview(ev));
     }
 

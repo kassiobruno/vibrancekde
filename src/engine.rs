@@ -5,7 +5,7 @@
 //! * qualquer outra janela                      -> nível "Windows" em todos os monitores
 //! * ao encerrar                                -> restaura o estado original
 
-use crate::config::{AppProfile, Config, Resolution, LEVEL_NEUTRAL};
+use crate::config::{AppProfile, Config, Resolution, LEVEL_MAX, LEVEL_NEUTRAL};
 use crate::kscreen::{self, ColorState, Method, OutputInfo, Via};
 use crate::procinfo::{self, WindowInfo};
 use anyhow::Result;
@@ -326,7 +326,7 @@ impl Engine {
                     .filter(|g| want.contains_key(g))
                     .or_else(|| managed.first().map(|o| o.name.clone()));
                 if let Some(t) = target {
-                    want.insert(t, p.clamp(LEVEL_NEUTRAL, 100));
+                    want.insert(t, p.clamp(LEVEL_NEUTRAL, LEVEL_MAX));
                 }
             }
         }

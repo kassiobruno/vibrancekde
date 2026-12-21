@@ -28,7 +28,7 @@ USO:
   vibrance-kde gui             abre a janela de configurações
   vibrance-kde status          mostra o estado do daemon em execução
   vibrance-kde list-outputs    lista monitores e modos de vídeo
-  vibrance-kde set <monitor> <nível>   aplica um nível manualmente (50 = normal, 100 = máximo)
+  vibrance-kde set <monitor> <nível>   aplica um nível manualmente (50 = normal, 100 = 2x, 200 = 4x)
   vibrance-kde reset           remove qualquer vibrance aplicado por este programa
   vibrance-kde autostart on|off        liga/desliga o início com o sistema
   vibrance-kde install         instala ícones, atalho de menu e script do KWin

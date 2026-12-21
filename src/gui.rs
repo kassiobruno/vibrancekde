@@ -183,6 +183,13 @@ impl App {
         v
     }
 
+    /// Algum monitor está usando a intensidade de cor do KDE (HDR ligado).
+    fn hdr_active(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.outputs.iter().any(|o| o.via.as_deref() == Some("gamut")))
+    }
+
     fn open_editor(&mut self, index: Option<usize>, profile: AppProfile) {
         self.refresh_outputs();
         let last_preview = profile.level;
@@ -237,7 +244,18 @@ impl App {
                     self.save();
                 }
             });
-            ui.label(RichText::new("50% = cores normais; 100% = saturação 2x.").small().weak());
+            ui.label(
+                RichText::new("50% = cores normais; 100% = saturação 2x; 200% = 4x (cores já saturadas cortam).")
+                    .small()
+                    .weak(),
+            );
+            if self.hdr_active() {
+                ui.label(
+                    RichText::new("HDR ligado: o KDE limita a intensidade de cor, então acima de 100% a barra não aumenta mais o efeito.")
+                        .small()
+                        .color(Color32::from_rgb(200, 160, 60)),
+                );
+            }
             ui.add_space(4.0);
 
             let mut changed = false;
@@ -442,6 +460,7 @@ impl App {
     fn editor_window(&mut self, ctx: &egui::Context) {
         let resolutions = self.resolutions();
         let never = self.cfg.never_switch_resolution;
+        let self_hdr = self.hdr_active();
         let Some(ed) = &mut self.editor else { return };
         let mut open = true;
         let mut save = false;
@@ -467,6 +486,13 @@ impl App {
                     ui.end_row();
                 });
                 ui.label(RichText::new("Mover o controle mostra o efeito ao vivo no monitor.").small().weak());
+                if self_hdr && ed.profile.level > crate::config::LEVEL_HDR_FULL {
+                    ui.label(
+                        RichText::new("HDR ligado: acima de 100% o efeito não aumenta (limite do KDE).")
+                            .small()
+                            .color(Color32::from_rgb(200, 160, 60)),
+                    );
+                }
                 ui.separator();
                 ui.checkbox(&mut ed.profile.change_resolution, "Trocar a resolução ao entrar no jogo")
                     .on_hover_text("Para jogos em janela ou sem bordas. Jogos em tela cheia já escolhem a própria resolução.");

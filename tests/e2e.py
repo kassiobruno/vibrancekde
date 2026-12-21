@@ -141,6 +141,11 @@ process = "cs2"
 level = 80
 
 [[apps]]
+name = "Jogo saturado"
+process = "vivid"
+level = 200
+
+[[apps]]
 name = "Jogo em janela"
 process = "Windowed.exe"
 level = 100
@@ -372,6 +377,50 @@ def main():
         daemon = subprocess.Popen([BIN, "--minimized"], env=env, stdout=log, stderr=subprocess.STDOUT)
         wait_for(lambda: gdbus("Status").returncode == 0, 10)
         wait_for(lambda: '"kwin_connected":true' in gdbus("Status").stdout.replace(" ", ""), 10)
+
+        print("== níveis acima de 100% (até 200% = saturação 4x)")
+        window("firefox")
+        write_config(CONFIG)
+        gdbus("Reload")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        window("vivid")                                # perfil com 200%
+        check(wait_for(lambda: effective(state()["DP-1"]), 10), "SDR: nível 200% aplicado e efetivo")
+        check(level_of(state()["DP-1"]) == 200, "perfil do nível 200% (4x)")
+        with open(state()["DP-1"]["iccProfilePath"], "rb") as f:
+            prof = f.read()
+        check(prof[36:40] == b"acsp" and int.from_bytes(prof[0:4], "big") == len(prof),
+              "perfil de 4x é um ICC válido (assinatura e tamanho do cabeçalho conferem)")
+        window("firefox")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        gdbus("Preview", "150")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 150, 10), "pré-visualização aceita 150%")
+        gdbus("Preview", "int32 250")                  # acima do máximo: limitado a 200
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 200, 10), "acima de 200% é limitado a 200%")
+        gdbus("Preview", "int32 -1")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        write_config(CONFIG.replace("windows_level = 50", "windows_level = 170"))
+        gdbus("Reload")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 170, 10), "nível do desktop em 170%")
+        write_config(CONFIG)
+        gdbus("Reload")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        r = subprocess.run([BIN, "set", "DP-1", "200"], env=env, capture_output=True, text=True)
+        check(r.returncode == 0 and level_of(state()["DP-1"]) == 200, "CLI: set DP-1 200")
+        r = subprocess.run([BIN, "set", "DP-1", "201"], env=env, capture_output=True, text=True)
+        check(r.returncode != 0, "CLI: 201 é rejeitado")
+        subprocess.run([BIN, "reset"], env=env, capture_output=True)
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+
+        print("== HDR com a barra acima de 100% (limite do KDE)")
+        set_display(hdr=True, wcg=True)
+        window("vivid")                                # 200% no HDR
+        check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == 100, 10),
+              "HDR: 200% da barra = 100% de intensidade de cor (máximo do KDE)")
+        check(not is_ours(state()["DP-1"]), "HDR: nenhum perfil ICC é aplicado")
+        window("firefox")
+        check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 10), "HDR: valor original volta")
+        set_display(hdr=False, wcg=False)
+        time.sleep(1.5)
 
         print("== encerramento limpo restaura os monitores")
         window("cs2")

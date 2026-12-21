@@ -33,14 +33,21 @@ const BRADFORD_D50_TO_D65: [[f64; 3]; 3] = [
 ];
 /// O KWin escala o XYZ assim antes de entrar no tag B2A.
 const KWIN_XYZ_MULT: f64 = 65536.0 / (2.0 * 65535.0);
-/// A CLUT guarda o intervalo [-2, 3]: sem recorte até saturação 3x.
-const CLUT_OFF: f64 = 2.0;
-const CLUT_SPAN: f64 = 5.0;
 const CLUT_GRID: usize = 17;
 const TABLE_ENTRIES: usize = 4096;
 
-/// Saturação máxima suportada sem recorte na CLUT.
-pub const MAX_FACTOR: f64 = 3.0;
+/// Saturação máxima suportada (nível 200% = 4x).
+pub const MAX_FACTOR: f64 = 4.0;
+
+/// A CLUT guarda `y + s*(c - y)` no intervalo [-2, 3] (offset e intervalo abaixo).
+///
+/// Acima de 3x alguns nós da grade passam desses limites e são recortados, mas isso não
+/// altera a imagem: a curva de saída recorta o resultado em [0, 1], e um nó recortado em 3
+/// continua acima de 1, então toda interpolação cruza o mesmo ponto. Medido em todos os cubos
+/// da grade 17^3 para 3x, 3,5x e 4x: diferença final de 0,00/255. Manter este intervalo
+/// preserva os perfis idênticos, byte a byte, aos gerados pelo liblcms2 (validação original).
+const CLUT_OFF: f64 = 2.0;
+const CLUT_SPAN: f64 = 5.0;
 
 fn matmul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let mut r = [[0.0; 3]; 3];
@@ -385,6 +392,127 @@ mod tests {
             assert_eq!(off % 4, 0);
             assert!(off + len <= p.len());
         }
+    }
+
+    // ---- simulação do pipeline do KWin sobre os bytes do perfil ----------------
+
+    fn be16(b: &[u8], o: usize) -> f64 {
+        f64::from(u16::from_be_bytes([b[o], b[o + 1]])) / 65535.0
+    }
+
+    /// Interpola linearmente uma tabela 1D de 16 bits (`x` em [0, 1]).
+    fn lut1d(b: &[u8], start: usize, entries: usize, x: f64) -> f64 {
+        let pos = x.clamp(0.0, 1.0) * (entries - 1) as f64;
+        let i = (pos.floor() as usize).min(entries - 2);
+        let f = pos - i as f64;
+        be16(b, start + i * 2) * (1.0 - f) + be16(b, start + (i + 1) * 2) * f
+    }
+
+    /// Aplica a tag B2A0 do perfil a um XYZ D50 (como o KWin o entrega: escalado por
+    /// `KWIN_XYZ_MULT`) e devolve o RGB de saída em [0, 1].
+    fn run_b2a(profile: &[u8], xyz_d50: [f64; 3]) -> [f64; 3] {
+        let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+        let mut off = None;
+        for t in 0..count {
+            let e = 132 + t * 12;
+            if &profile[e..e + 4] == b"B2A0" {
+                off = Some(u32::from_be_bytes(profile[e + 4..e + 8].try_into().unwrap()) as usize);
+            }
+        }
+        let lut = &profile[off.expect("B2A0")..];
+        let grid = lut[10] as usize;
+        let mut m = [[0.0f64; 3]; 3];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                let o = 12 + (i * 3 + j) * 4;
+                *v = f64::from(i32::from_be_bytes(lut[o..o + 4].try_into().unwrap())) / 65536.0;
+            }
+        }
+        let n_in = u16::from_be_bytes([lut[48], lut[49]]) as usize;
+        let n_out = u16::from_be_bytes([lut[50], lut[51]]) as usize;
+        let in_start = 52;
+        let clut_start = in_start + 3 * n_in * 2;
+        let out_start = clut_start + grid * grid * grid * 3 * 2;
+
+        let v: [f64; 3] = std::array::from_fn(|i| {
+            (0..3).map(|j| m[i][j] * xyz_d50[j] * KWIN_XYZ_MULT).sum::<f64>()
+        });
+        let enc: [f64; 3] = std::array::from_fn(|c| lut1d(lut, in_start + c * n_in * 2, n_in, v[c]));
+
+        // interpolação trilinear na CLUT (o primeiro canal varia mais devagar)
+        let pos: [f64; 3] = std::array::from_fn(|c| enc[c].clamp(0.0, 1.0) * (grid - 1) as f64);
+        let i0: [usize; 3] = std::array::from_fn(|c| (pos[c].floor() as usize).min(grid - 2));
+        let fr: [f64; 3] = std::array::from_fn(|c| pos[c] - i0[c] as f64);
+        let mut out = [0.0f64; 3];
+        for corner in 0..8 {
+            let (dx, dy, dz) = (corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+            let w = (if dx == 1 { fr[0] } else { 1.0 - fr[0] })
+                * (if dy == 1 { fr[1] } else { 1.0 - fr[1] })
+                * (if dz == 1 { fr[2] } else { 1.0 - fr[2] });
+            let idx = (((i0[0] + dx) * grid + (i0[1] + dy)) * grid + (i0[2] + dz)) * 3;
+            for (c, o) in out.iter_mut().enumerate() {
+                *o += w * be16(lut, clut_start + (idx + c) * 2);
+            }
+        }
+        std::array::from_fn(|c| lut1d(lut, out_start + c * n_out * 2, n_out, out[c]))
+    }
+
+    /// Saturação ideal: `y + s*(c - y)` sobre o sinal codificado em gama 2.2, recortada.
+    fn ideal(lin: [f64; 3], s: f64) -> [f64; 3] {
+        let g: [f64; 3] = std::array::from_fn(|i| lin[i].powf(1.0 / GAMMA));
+        let y = W[0] * g[0] + W[1] * g[1] + W[2] * g[2];
+        std::array::from_fn(|i| (y + s * (g[i] - y)).clamp(0.0, 1.0))
+    }
+
+    /// Maior diferença entre o pipeline simulado e o ideal, em vários RGB lineares.
+    fn max_error(s: f64) -> f64 {
+        let profile = build_profile("t", s);
+        let to_xyz = inv(&matmul(&inv(&M_SRGB), &BRADFORD_D50_TO_D65));
+        let levels = [0.0, 0.02, 0.1, 0.25, 0.5, 0.75, 1.0];
+        let mut worst = 0.0f64;
+        for &r in &levels {
+            for &g in &levels {
+                for &b in &levels {
+                    let lin = [r, g, b];
+                    let xyz: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| to_xyz[i][j] * lin[j]).sum());
+                    let got = run_b2a(&profile, xyz);
+                    let want = ideal(lin, s);
+                    for c in 0..3 {
+                        worst = worst.max((got[c] - want[c]).abs());
+                    }
+                }
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn pipeline_matches_ideal_saturation_up_to_4x() {
+        // 1/255 = 0,0039. O erro real é ~0,0003; a tolerância é folgada só o bastante para não
+        // oscilar, mas muito abaixo de 1/255, então detecta qualquer recorte.
+        for (s, tol) in [(1.0, 0.002), (1.5, 0.002), (2.0, 0.002), (3.0, 0.002), (3.5, 0.003), (4.0, 0.003)] {
+            let e = max_error(s);
+            println!("s = {s}: erro máximo {:.5} ({:.2}/255)", e, e * 255.0);
+            assert!(e < tol, "s = {s}: erro {e} acima de {tol}");
+        }
+    }
+
+    #[test]
+    fn clipping_in_the_clut_above_3x_does_not_change_the_image() {
+        // Em 4x há nós fora de [-2, 3] (ex.: azul puro dá 3,78). O teste do pipeline acima
+        // já prova que a imagem final fica correta; aqui só documentamos que o recorte existe.
+        let clipped = (0..17usize)
+            .flat_map(|i| (0..17usize).flat_map(move |j| (0..17usize).map(move |l| (i, j, l))))
+            .filter(|&(i, j, l)| {
+                let (r, g, b) = (i as f64 / 16.0, j as f64 / 16.0, l as f64 / 16.0);
+                let y = W[0] * r + W[1] * g + W[2] * b;
+                [r, g, b].iter().any(|c| {
+                    let v = y + 4.0 * (c - y);
+                    v > CLUT_SPAN - CLUT_OFF || v < -CLUT_OFF
+                })
+            })
+            .count();
+        assert!(clipped > 0, "em 4x deveria haver nós recortados");
     }
 
     #[test]

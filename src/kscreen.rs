@@ -3,7 +3,7 @@
 //! No Plasma 6 o KWin é dono do pipeline de cores. O jeito suportado de mudar
 //! o perfil ICC e o modo de vídeo de um monitor é pelo `kscreen-doctor`.
 
-use crate::config::{level_to_factor, Resolution, LEVEL_NEUTRAL};
+use crate::config::{level_to_factor, Resolution, LEVEL_HDR_FULL, LEVEL_NEUTRAL};
 use crate::icc;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -460,11 +460,13 @@ fn power_arg(p: Power) -> &'static str {
 
 /// Valor de `sdrGamut` (0 a 100) para um nível do vibrance.
 ///
-/// O nível neutro (50) devolve o valor original do usuário e o máximo (100) vai a 100%,
-/// interpolando entre os dois.
+/// O nível neutro (50) devolve o valor original do usuário e o nível `LEVEL_HDR_FULL` (100)
+/// vai a 100%, interpolando entre os dois. A intensidade de cor do KDE não passa de 100%,
+/// então níveis acima de 100 não aumentam mais o efeito no HDR.
 pub fn gamut_percent(original: u8, level: u8) -> u8 {
     let original = f64::from(original.min(100));
-    let t = f64::from(level.clamp(LEVEL_NEUTRAL, 100) - LEVEL_NEUTRAL) / f64::from(100 - LEVEL_NEUTRAL);
+    let t = f64::from(level.clamp(LEVEL_NEUTRAL, LEVEL_HDR_FULL) - LEVEL_NEUTRAL)
+        / f64::from(LEVEL_HDR_FULL - LEVEL_NEUTRAL);
     (original + (100.0 - original) * t).round().clamp(0.0, 100.0) as u8
 }
 
@@ -675,6 +677,9 @@ mod tests {
         assert_eq!(gamut_percent(0, 80), 60);
         assert_eq!(gamut_percent(100, 80), 100);
         assert_eq!(gamut_percent(20, 0), 20); // abaixo do neutro não reduz
+        // o KDE limita a intensidade de cor a 100%: acima de 100% da barra nada muda
+        assert_eq!(gamut_percent(20, 150), 100);
+        assert_eq!(gamut_percent(20, 200), 100);
     }
 
     #[test]

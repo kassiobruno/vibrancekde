@@ -1,5 +1,14 @@
 # Changelog
 
+## Não lançado
+
+- A barra de vibrance agora vai de 50% a **200%** (antes parava em 100%). A escala é linear:
+  50% = normal, 100% = saturação 2x, 200% = 4x. O gerador de perfil foi validado até 4x
+  simulando o pipeline do KWin (erro máximo de 0,08/255), e os perfis até 2x continuam idênticos,
+  byte a byte, aos gerados pelo liblcms2.
+- No HDR a "intensidade de cor" do KDE não passa de 100%, então acima de 100% da barra o efeito
+  não aumenta; a janela avisa quando isso se aplica.
+
 ## 0.1.4
 
 - **Correção:** se o programa fosse encerrado de forma brusca (queda, `kill`) exatamente entre
