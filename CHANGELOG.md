@@ -2,12 +2,15 @@
 
 ## Não lançado
 
-- A barra de vibrance agora vai de 50% a **200%** (antes parava em 100%). A escala é linear:
-  50% = normal, 100% = saturação 2x, 200% = 4x. O gerador de perfil foi validado até 4x
-  simulando o pipeline do KWin (erro máximo de 0,08/255), e os perfis até 2x continuam idênticos,
-  byte a byte, aos gerados pelo liblcms2.
-- No HDR a "intensidade de cor" do KDE não passa de 100%, então acima de 100% da barra o efeito
-  não aumenta; a janela avisa quando isso se aplica.
+- **Nova escala da barra: 0% é o padrão do monitor e 100% é o máximo.** Antes 50% era o "normal"
+  (herança do vibranceGUI) e a metade de baixo da barra não existia. A escala é linear:
+  no SDR vai de 1x a 4x de saturação; no HDR vai do valor de intensidade de cor que você já tinha
+  até 100%, trabalhando ao longo de toda a barra.
+- Configurações antigas são convertidas sozinhas, mantendo a mesma saturação (por exemplo, o antigo
+  100% = 2x vira 33%). O arquivo passa a ter o campo `scale = 2`.
+- `vibrance-kde set <monitor> <0 a 100>`.
+- O gerador de perfil foi validado até 4x simulando o pipeline do KWin (erro máximo de 0,08/255), e
+  os perfis até 2x continuam idênticos, byte a byte, aos gerados pelo liblcms2.
 
 ## 0.1.4
 

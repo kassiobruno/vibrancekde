@@ -6,17 +6,33 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Nível neutro (sem alteração), como o "50%" do vibranceGUI.
-pub const LEVEL_NEUTRAL: u8 = 50;
-/// Nível máximo (4x de saturação). O vibranceGUI parava em 100% (2x); acima disso as cores
-/// já saturadas cortam rápido, mas há quem queira o efeito mais forte.
-pub const LEVEL_MAX: u8 = 200;
-/// Nível a partir do qual o HDR (intensidade de cor do KDE, limitada a 100%) já está no máximo.
-pub const LEVEL_HDR_FULL: u8 = 100;
+/// Nível neutro: 0% é o padrão do monitor, sem nenhuma alteração.
+pub const LEVEL_NEUTRAL: u8 = 0;
+/// Nível máximo: 100%.
+pub const LEVEL_MAX: u8 = 100;
+/// Saturação (fator) que o nível máximo atinge no modo SDR.
+pub const SDR_MAX_FACTOR: f64 = 4.0;
 
-/// Converte o nível do slider (50..=200) em fator de saturação (1.0..=4.0).
+/// Versão da escala dos níveis gravada no arquivo.
+/// * 1: escala herdada do vibranceGUI, de 50% (normal) a 200% (4x).
+/// * 2: escala atual, de 0% (normal) a 100% (máximo).
+const SCALE_CURRENT: u8 = 2;
+
+/// Converte o nível (0..=100) em fator de saturação no SDR (1.0..=4.0), de forma linear.
 pub fn level_to_factor(level: u8) -> f64 {
-    f64::from(level.clamp(LEVEL_NEUTRAL, LEVEL_MAX)) / f64::from(LEVEL_NEUTRAL)
+    let t = f64::from(level.clamp(LEVEL_NEUTRAL, LEVEL_MAX)) / f64::from(LEVEL_MAX);
+    1.0 + (SDR_MAX_FACTOR - 1.0) * t
+}
+
+/// Converte um nível da escala antiga (50..=200) para a atual (0..=100), mantendo a mesma
+/// saturação: 50 -> 0, 100 (2x) -> 33, 200 (4x) -> 100.
+fn migrate_level_v1(old: u8) -> u8 {
+    let t = f64::from(old.clamp(50, 200) - 50) / 150.0;
+    (t * f64::from(LEVEL_MAX)).round() as u8
+}
+
+fn legacy_scale() -> u8 {
+    1 // arquivo sem o campo `scale` foi escrito na escala antiga
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -39,7 +55,7 @@ pub struct AppProfile {
     pub name: String,
     /// Nome do processo (sem `.exe`, sem diferenciar maiúsculas) ou classe da janela.
     pub process: String,
-    /// Nível de vibrance dentro do jogo (50..=200).
+    /// Nível de vibrance dentro do jogo (0..=100).
     #[serde(default = "default_ingame_level")]
     pub level: u8,
     /// Trocar a resolução do monitor enquanto o jogo estiver em foco.
@@ -50,12 +66,16 @@ pub struct AppProfile {
 }
 
 fn default_ingame_level() -> u8 {
-    75
+    20
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Versão da escala dos níveis (veja `SCALE_CURRENT`). Um arquivo sem este campo é da
+    /// escala antiga e é convertido ao carregar.
+    #[serde(default = "legacy_scale")]
+    pub scale: u8,
     /// Liga/desliga a observação de janelas.
     pub enabled: bool,
     /// Nível usado fora dos jogos ("Windows Vibrance Level").
@@ -70,6 +90,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            scale: SCALE_CURRENT,
             enabled: true,
             windows_level: LEVEL_NEUTRAL,
             affect_primary_only: false,
@@ -95,6 +116,7 @@ impl Config {
         match std::fs::read_to_string(Self::path()) {
             Ok(text) => match toml::from_str::<Config>(&text) {
                 Ok(mut cfg) => {
+                    cfg.migrate();
                     cfg.sanitize();
                     cfg
                 }
@@ -105,6 +127,19 @@ impl Config {
             },
             Err(_) => Config::default(),
         }
+    }
+
+    /// Converte uma configuração da escala antiga (50..=200) para a atual (0..=100).
+    /// Só acontece em memória; o arquivo é regravado na próxima vez que alguém salvar.
+    pub fn migrate(&mut self) {
+        if self.scale >= SCALE_CURRENT {
+            return;
+        }
+        self.windows_level = migrate_level_v1(self.windows_level);
+        for app in &mut self.apps {
+            app.level = migrate_level_v1(app.level);
+        }
+        self.scale = SCALE_CURRENT;
     }
 
     /// Mantém todos os valores em faixas válidas.
@@ -150,13 +185,56 @@ mod tests {
 
     #[test]
     fn factor_mapping() {
-        assert!((level_to_factor(50) - 1.0).abs() < 1e-9);
-        assert!((level_to_factor(75) - 1.5).abs() < 1e-9);
-        assert!((level_to_factor(100) - 2.0).abs() < 1e-9);
-        assert!((level_to_factor(150) - 3.0).abs() < 1e-9);
-        assert!((level_to_factor(200) - 4.0).abs() < 1e-9);
-        assert!((level_to_factor(250) - 4.0).abs() < 1e-9); // acima do máximo é limitado
-        assert!((level_to_factor(0) - 1.0).abs() < 1e-9);
+        assert!((level_to_factor(0) - 1.0).abs() < 1e-9); // 0% = padrão do monitor
+        assert!((level_to_factor(50) - 2.5).abs() < 1e-9);
+        assert!((level_to_factor(100) - 4.0).abs() < 1e-9);
+        assert!((level_to_factor(150) - 4.0).abs() < 1e-9); // acima do máximo é limitado
+        // cresce sempre, sem degraus: cada ponto da barra aumenta a saturação
+        for l in 0..100u8 {
+            assert!(level_to_factor(l + 1) > level_to_factor(l));
+        }
+    }
+
+    #[test]
+    fn old_scale_is_converted_keeping_the_same_saturation() {
+        // saturação antiga = nível/50; nova = 1 + 3*nível/100
+        for old in [50u8, 60, 75, 80, 100, 120, 150, 200] {
+            let before = f64::from(old) / 50.0;
+            let after = level_to_factor(migrate_level_v1(old));
+            assert!((before - after).abs() < 0.03, "old={old}: {before} vs {after}");
+        }
+        assert_eq!(migrate_level_v1(50), 0);
+        assert_eq!(migrate_level_v1(100), 33);
+        assert_eq!(migrate_level_v1(200), 100);
+        assert_eq!(migrate_level_v1(0), 0); // fora da faixa antiga: limitado
+        assert_eq!(migrate_level_v1(255), 100);
+    }
+
+    #[test]
+    fn file_without_scale_is_treated_as_old_and_converted() {
+        let mut cfg: Config = toml::from_str(
+            "windows_level = 60\n[[apps]]\nname = \"a\"\nprocess = \"a\"\nlevel = 100\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.scale, 1, "sem o campo `scale` o arquivo é da escala antiga");
+        cfg.migrate();
+        assert_eq!(cfg.scale, SCALE_CURRENT);
+        assert_eq!(cfg.windows_level, 7); // 60 antigo = 1,2x
+        assert_eq!(cfg.apps[0].level, 33); // 100 antigo = 2x
+        // migrar de novo não converte outra vez
+        cfg.migrate();
+        assert_eq!(cfg.apps[0].level, 33);
+    }
+
+    #[test]
+    fn file_with_current_scale_is_not_converted() {
+        let mut cfg: Config = toml::from_str(
+            "scale = 2\nwindows_level = 30\n[[apps]]\nname = \"a\"\nprocess = \"a\"\nlevel = 80\n",
+        )
+        .unwrap();
+        cfg.migrate();
+        assert_eq!(cfg.windows_level, 30);
+        assert_eq!(cfg.apps[0].level, 80);
     }
 
     #[test]
@@ -173,30 +251,32 @@ mod tests {
         cfg.apps.push(AppProfile {
             name: "CS2".into(),
             process: "cs2".into(),
-            level: 80,
+            level: 40,
             change_resolution: true,
             resolution: Some(Resolution { width: 1920, height: 1080, refresh: 144 }),
         });
         let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("scale = 2"), "a escala é gravada no arquivo");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg, back);
-        assert_eq!(back.find_profile(&["CS2".to_string()]).unwrap().level, 80);
+        assert_eq!(back.scale, SCALE_CURRENT);
+        assert_eq!(back.find_profile(&["CS2".to_string()]).unwrap().level, 40);
     }
 
     #[test]
-    fn levels_up_to_200_are_kept_and_larger_are_limited() {
+    fn levels_above_the_maximum_are_limited() {
         let mut cfg: Config = toml::from_str(
-            "windows_level = 180\n[[apps]]\nname = \"a\"\nprocess = \"a\"\nlevel = 250\n",
+            "scale = 2\nwindows_level = 180\n[[apps]]\nname = \"a\"\nprocess = \"a\"\nlevel = 250\n",
         )
         .unwrap();
         cfg.sanitize();
-        assert_eq!(cfg.windows_level, 180);
-        assert_eq!(cfg.apps[0].level, 200);
+        assert_eq!(cfg.windows_level, 100);
+        assert_eq!(cfg.apps[0].level, 100);
     }
 
     #[test]
     fn partial_toml_uses_defaults() {
-        let cfg: Config = toml::from_str("windows_level = 60").unwrap();
+        let cfg: Config = toml::from_str("scale = 2\nwindows_level = 60").unwrap();
         assert!(cfg.enabled);
         assert_eq!(cfg.windows_level, 60);
     }

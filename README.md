@@ -48,7 +48,7 @@ e uma janela de configurações que só existe quando você a abre.
 | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` | Script do KWin liga `workspace.windowActivated` ao daemon por D-Bus (sem polling) |
 | Nome do processo igual ao cadastrado | Mesmo critério, também por classe da janela (`steam_app_730`) e linha de comando (jogos Wine/Proton) |
 | NVAPI `SetDVCLevel` / AMD ADL | Perfil ICC com tabela 3D aplicado ao monitor via `kscreen-doctor` |
-| Nível "Windows" e nível "ingame" | Nível do desktop e nível por programa (50% = normal, 100% = saturação 2x, até 200% = 4x) |
+| Nível "Windows" e nível "ingame" | Nível do desktop e nível por programa, de 0% (padrão do monitor) a 100% (máximo) |
 | Aplica no monitor da janela do jogo | Idem; opção "somente monitor principal" |
 | Troca de resolução por jogo / "Never change resolutions" | Idem, via modos do `kscreen-doctor` |
 | Restaura ao sair | Restaura cor e resolução ao sair, com `SIGTERM` e depois de queda do programa |
@@ -116,7 +116,7 @@ Linha de comando:
 ```
 vibrance-kde status               estado do daemon
 vibrance-kde list-outputs         monitores e modos de vídeo
-vibrance-kde set DP-1 75          aplica 75% manualmente (50 a 200)
+vibrance-kde set DP-1 40          aplica o nível 40% manualmente (0 a 100)
 vibrance-kde reset                remove o vibrance de todos os monitores
 vibrance-kde autostart on|off
 RUST_LOG=debug vibrance-kde --minimized   mostra os comandos enviados ao kscreen-doctor
@@ -132,13 +132,13 @@ Configuração: `~/.config/vibrance-kde/config.toml`.
 - No modo SDR o vibrance exige o modo de cor **"preferir precisão"** do KWin, que adiciona uma passada de
   tela cheia por quadro. Em uma GPU como a RX 7900 XTX o custo deve ser desprezível.
 - Como nos drivers do Windows, a matriz é linear: cores já saturadas cortam em valores altos.
-  A barra vai de 50% a 200% (saturação de 1x a 4x), mas para a maioria dos jogos 60-80% é um bom
-  ponto; acima de 100% o corte de cores fica evidente.
+  A barra vai de 0% (padrão do monitor) a 100% (saturação 4x no SDR), de forma linear. Para a maioria
+  dos jogos 15% a 40% já é bastante; nos valores altos o corte de cores fica evidente.
 - **HDR:** com o HDR ligado o KWin ignora o perfil ICC do modo SDR, então o vibrance passa a usar a
   "intensidade de cor" (*sRGB color intensity*) das configurações de tela do KDE. O nível 50% mantém o
-  valor que você já tinha e 100% leva a 100%. O efeito é limitado ao gamut nativo do monitor, então
-  não equivale exatamente ao "2x" do modo SDR. **Acima de 100% da barra o efeito no HDR não aumenta**
-  (a intensidade de cor do KDE não passa de 100%); a janela avisa quando isso se aplica. Ligar ou desligar o HDR com o jogo aberto é percebido
+  valor que você já tinha (0% da barra) e vai subindo ao longo de toda a barra até 100% da intensidade
+  de cor (100% da barra). O máximo é o gamut nativo do monitor (limite do KDE), então o efeito no
+  HDR não chega ao "4x" do SDR; a janela avisa quando o HDR está em uso. Ligar ou desligar o HDR com o jogo aberto é percebido
   em até 10 segundos (um `kscreen-doctor -j` leve, só enquanto há vibrance aplicado ou um jogo em foco).
 - **Gama ampla (WCG) sem HDR:** o KWin descarta perfis ICC nesse modo e não informa o valor original
   da intensidade de cor. O programa não altera o monitor e a janela avisa o motivo. Ative o HDR ou

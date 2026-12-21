@@ -3,7 +3,7 @@
 //! No Plasma 6 o KWin é dono do pipeline de cores. O jeito suportado de mudar
 //! o perfil ICC e o modo de vídeo de um monitor é pelo `kscreen-doctor`.
 
-use crate::config::{level_to_factor, Resolution, LEVEL_HDR_FULL, LEVEL_NEUTRAL};
+use crate::config::{level_to_factor, Resolution, LEVEL_MAX, LEVEL_NEUTRAL};
 use crate::icc;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -409,8 +409,8 @@ fn unique_nonce() -> String {
 pub fn create_profile(output: &str, level: u8) -> Result<PathBuf> {
     let path = profile_path(output, level, &unique_nonce());
     std::fs::create_dir_all(profile_dir()).context("criando diretório de perfis ICC")?;
-    let pct = u32::from(level) - u32::from(LEVEL_NEUTRAL);
-    let desc = format!("vibrance-kde +{}% ({output})", pct * 2);
+    let pct = ((level_to_factor(level) - 1.0) * 100.0).round() as u32;
+    let desc = format!("vibrance-kde +{pct}% ({output})");
     let data = icc::build_profile(&desc, level_to_factor(level));
     let tmp = path.with_extension("icc.tmp");
     std::fs::write(&tmp, data).context("escrevendo perfil ICC")?;
@@ -460,13 +460,13 @@ fn power_arg(p: Power) -> &'static str {
 
 /// Valor de `sdrGamut` (0 a 100) para um nível do vibrance.
 ///
-/// O nível neutro (50) devolve o valor original do usuário e o nível `LEVEL_HDR_FULL` (100)
-/// vai a 100%, interpolando entre os dois. A intensidade de cor do KDE não passa de 100%,
-/// então níveis acima de 100 não aumentam mais o efeito no HDR.
+/// O nível 0% devolve o valor original do usuário e o nível 100% leva a intensidade de cor
+/// a 100% (o máximo do KDE, o gamut nativo do monitor), crescendo de forma linear em toda a
+/// barra entre os dois.
 pub fn gamut_percent(original: u8, level: u8) -> u8 {
     let original = f64::from(original.min(100));
-    let t = f64::from(level.clamp(LEVEL_NEUTRAL, LEVEL_HDR_FULL) - LEVEL_NEUTRAL)
-        / f64::from(LEVEL_HDR_FULL - LEVEL_NEUTRAL);
+    let t = f64::from(level.clamp(LEVEL_NEUTRAL, LEVEL_MAX) - LEVEL_NEUTRAL)
+        / f64::from(LEVEL_MAX - LEVEL_NEUTRAL);
     (original + (100.0 - original) * t).round().clamp(0.0, 100.0) as u8
 }
 
@@ -671,40 +671,42 @@ mod tests {
 
     #[test]
     fn gamut_percent_interpolates_from_original_to_full() {
-        assert_eq!(gamut_percent(20, 50), 20); // neutro = valor do usuário
-        assert_eq!(gamut_percent(20, 100), 100);
-        assert_eq!(gamut_percent(20, 75), 60);
-        assert_eq!(gamut_percent(0, 80), 60);
-        assert_eq!(gamut_percent(100, 80), 100);
-        assert_eq!(gamut_percent(20, 0), 20); // abaixo do neutro não reduz
-        // o KDE limita a intensidade de cor a 100%: acima de 100% da barra nada muda
-        assert_eq!(gamut_percent(20, 150), 100);
-        assert_eq!(gamut_percent(20, 200), 100);
+        assert_eq!(gamut_percent(20, 0), 20); // 0% = valor do usuário
+        assert_eq!(gamut_percent(20, 100), 100); // 100% = máximo do KDE
+        assert_eq!(gamut_percent(20, 50), 60);
+        assert_eq!(gamut_percent(0, 25), 25);
+        assert_eq!(gamut_percent(100, 40), 100); // já no máximo: nada a subir
+        assert_eq!(gamut_percent(20, 150), 100); // acima do máximo é limitado
+        // a barra inteira trabalha: cada ponto aumenta (ou mantém) a intensidade
+        for l in 0..100u8 {
+            assert!(gamut_percent(0, l + 1) >= gamut_percent(0, l));
+        }
+        assert!(gamut_percent(0, 1) < gamut_percent(0, 99));
     }
 
     #[test]
     fn gamut_args_and_undo() {
         let orig = ColorState { sdr_gamut: Some(20), ..ColorState::neutral() };
-        let (a, p) = level_args("DP-1", 80, &orig, Some(Via::Gamut), None).unwrap();
-        assert_eq!(a, vec!["output.DP-1.sdrGamut.68".to_string()]);
+        let (a, p) = level_args("DP-1", 60, &orig, Some(Via::Gamut), None).unwrap();
+        assert_eq!(a, vec!["output.DP-1.sdrGamut.68".to_string()]); // 20 + 80*0,6
         assert!(p.is_none());
         // neutro desfaz para o valor original
-        let (a, _) = level_args("DP-1", 50, &orig, Some(Via::Gamut), Some(Via::Gamut)).unwrap();
+        let (a, _) = level_args("DP-1", 0, &orig, Some(Via::Gamut), Some(Via::Gamut)).unwrap();
         assert_eq!(a, vec!["output.DP-1.sdrGamut.20".to_string()]);
         // sem original conhecido não aplica (não dá para restaurar depois)
         let none = ColorState::neutral();
-        assert!(level_args("DP-1", 80, &none, Some(Via::Gamut), None).is_err());
+        assert!(level_args("DP-1", 60, &none, Some(Via::Gamut), None).is_err());
     }
 
     #[test]
     fn switching_method_undoes_the_previous_one_first() {
         let orig = ColorState { sdr_gamut: Some(20), ..ColorState::neutral() };
         // estava com ICC e o HDR foi ligado: restaura o ICC e aplica a intensidade de cor
-        let (a, _) = level_args("DP-1", 80, &orig, Some(Via::Gamut), Some(Via::Icc)).unwrap();
+        let (a, _) = level_args("DP-1", 60, &orig, Some(Via::Gamut), Some(Via::Icc)).unwrap();
         assert!(a[0].ends_with("colorProfileSource.sRGB"));
         assert!(a.last().unwrap().ends_with("sdrGamut.68"));
         // estava com intensidade de cor e o HDR foi desligado: volta o valor e aplica o ICC
-        let (a, p) = level_args("DP-1", 80, &orig, Some(Via::Icc), Some(Via::Gamut)).unwrap();
+        let (a, p) = level_args("DP-1", 60, &orig, Some(Via::Icc), Some(Via::Gamut)).unwrap();
         assert_eq!(a[0], "output.DP-1.sdrGamut.20");
         assert!(a.iter().any(|x| x.contains("iccprofile")));
         assert!(p.is_some());
@@ -720,7 +722,7 @@ mod tests {
 
     #[test]
     fn neutral_level_restores_instead_of_profile() {
-        let (a, p) = level_args("DP-1", 50, &ColorState::neutral(), Some(Via::Icc), None).unwrap();
+        let (a, p) = level_args("DP-1", 0, &ColorState::neutral(), Some(Via::Icc), None).unwrap();
         assert!(a.iter().all(|s| !s.contains("iccprofile")));
         assert!(p.is_none());
     }

@@ -130,25 +130,26 @@ def write_config(text):
 
 
 CONFIG = """
+scale = 2
 enabled = true
-windows_level = 50
+windows_level = 0
 affect_primary_only = false
 never_switch_resolution = false
 
 [[apps]]
 name = "Counter-Strike 2"
 process = "cs2"
-level = 80
+level = 40
 
 [[apps]]
 name = "Jogo saturado"
 process = "vivid"
-level = 200
+level = 100
 
 [[apps]]
 name = "Jogo em janela"
 process = "Windowed.exe"
-level = 100
+level = 60
 change_resolution = true
 resolution = { width = 1920, height = 1080, refresh = 144 }
 """
@@ -191,7 +192,7 @@ def main():
         o = state()["DP-1"]
         check(o["source"] == "ICC", "colorProfileSource = ICC")
         check(o["power"] == "prefer accuracy", "colorPowerTradeoff = preferAccuracy (necessário p/ shader ICC do KWin)")
-        check(level_of(o) == 80, "perfil do nível 80%")
+        check(level_of(o) == 40, "perfil do nível 40%")
         check(effective(o), "perfil carregado no KWin e fonte ICC (saturação efetiva)")
         check(not is_ours(state()["HDMI-A-1"]), "HDMI-A-1 não é alterado (jogo está em DP-1)")
         with open(o["iccProfilePath"], "rb") as f:
@@ -218,7 +219,7 @@ def main():
         print("== troca de resolução (jogo em janela)")
         window("windowed", output="DP-1")  # casa com 'Windowed.exe' (ignora .exe e caixa)
         check(wait_for(lambda: state()["DP-1"]["currentModeId"] == "2", 10), "resolução trocada para 1920x1080@144")
-        check(level_of(state()["DP-1"]) == 100, "nível 100% aplicado junto")
+        check(level_of(state()["DP-1"]) == 60, "nível 60% aplicado junto")
         window("firefox")
         check(wait_for(lambda: state()["DP-1"]["currentModeId"] == "1", 10), "resolução original restaurada")
         check(wait_for(lambda: not is_ours(state()["DP-1"]), 10), "cor restaurada")
@@ -247,14 +248,14 @@ def main():
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
 
         print("== nível do desktop")
-        write_config(CONFIG.replace("windows_level = 50", "windows_level = 60"))
+        write_config(CONFIG.replace("windows_level = 0", "windows_level = 20"))
         gdbus("Reload")
         check(wait_for(lambda: is_ours(state()["DP-1"]) and is_ours(state()["HDMI-A-1"]), 10),
               "nível 60% aplicado em todos os monitores")
-        check(level_of(state()["DP-1"]) == 60, "perfil do nível 60%")
+        check(level_of(state()["DP-1"]) == 20, "perfil do nível 20%")
         window("cs2")
-        check(wait_for(lambda: level_of(state()["DP-1"]) == 80, 10), "jogo sobe para 80% em DP-1")
-        check(level_of(state()["HDMI-A-1"]) == 60, "HDMI-A-1 fica em 60%")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 40, 10), "jogo sobe para 40% em DP-1")
+        check(level_of(state()["HDMI-A-1"]) == 20, "HDMI-A-1 fica em 20%")
 
         print("== desativar o observador")
         gdbus("SetEnabled", "false")
@@ -268,10 +269,31 @@ def main():
         write_config(CONFIG)  # desktop 50
         gdbus("Reload")
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
-        gdbus("Preview", "90")
-        check(wait_for(lambda: level_of(state()["DP-1"]) == 90, 10), "preview aplica 90%")
+        gdbus("Preview", "70")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 70, 10), "preview aplica 70%")
         gdbus("Preview", "int32 -1")
         check(wait_for(lambda: not is_ours(state()["DP-1"]), 10), "fim do preview restaura")
+
+        print("== configuração da escala antiga (50% a 200%) é convertida sozinha")
+        window("firefox")
+        old_cfg = """
+windows_level = 50
+[[apps]]
+name = "Counter-Strike 2"
+process = "cs2"
+level = 80
+"""                                                     # sem 'scale': escala antiga (80 = 1,6x)
+        write_config(old_cfg)
+        gdbus("Reload")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        window("cs2")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 20, 10),
+              "nível antigo 80 (1,6x) vira 20 na escala nova (1 + 3*0,2 = 1,6x)")
+        window("firefox")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        write_config(CONFIG)
+        gdbus("Reload")
+        time.sleep(0.5)
 
         print("== BUG: reiniciou a sessão e o jogo abre com a cor padrão")
         window("firefox")
@@ -315,7 +337,7 @@ def main():
         set_display(hdr=True, wcg=True)               # o usuário liga o HDR no Plasma
         window("cs2")                                  # jogo com 80%
         check(wait_for(lambda: gamut_active(state()["DP-1"]), 10), "HDR: intensidade de cor aplicada")
-        check(state()["DP-1"]["sdrGamut"] == 68, "80% = 20 + (100-20)*0,6 = 68% de intensidade de cor")
+        check(state()["DP-1"]["sdrGamut"] == 52, "40% da barra = 20 + (100-20)*0,4 = 52% de intensidade de cor")
         check(not is_ours(state()["DP-1"]), "HDR: nenhum perfil ICC é aplicado (o KWin o ignoraria)")
         check(state()["DP-1"]["source"] == "sRGB", "HDR: o perfil ICC do SDR não é tocado")
         window("firefox")
@@ -378,44 +400,54 @@ def main():
         wait_for(lambda: gdbus("Status").returncode == 0, 10)
         wait_for(lambda: '"kwin_connected":true' in gdbus("Status").stdout.replace(" ", ""), 10)
 
-        print("== níveis acima de 100% (até 200% = saturação 4x)")
+        print("== nível máximo (100% = saturação 4x) e limites")
         window("firefox")
         write_config(CONFIG)
         gdbus("Reload")
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
-        window("vivid")                                # perfil com 200%
-        check(wait_for(lambda: effective(state()["DP-1"]), 10), "SDR: nível 200% aplicado e efetivo")
-        check(level_of(state()["DP-1"]) == 200, "perfil do nível 200% (4x)")
+        window("vivid")                                # perfil com 100% (máximo)
+        check(wait_for(lambda: effective(state()["DP-1"]), 10), "SDR: nível máximo (100%) aplicado e efetivo")
+        check(level_of(state()["DP-1"]) == 100, "perfil do nível 100% (saturação máxima, 4x)")
         with open(state()["DP-1"]["iccProfilePath"], "rb") as f:
             prof = f.read()
         check(prof[36:40] == b"acsp" and int.from_bytes(prof[0:4], "big") == len(prof),
               "perfil de 4x é um ICC válido (assinatura e tamanho do cabeçalho conferem)")
         window("firefox")
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
-        gdbus("Preview", "150")
-        check(wait_for(lambda: level_of(state()["DP-1"]) == 150, 10), "pré-visualização aceita 150%")
-        gdbus("Preview", "int32 250")                  # acima do máximo: limitado a 200
-        check(wait_for(lambda: level_of(state()["DP-1"]) == 200, 10), "acima de 200% é limitado a 200%")
+        gdbus("Preview", "75")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 75, 10), "pré-visualização aceita 75%")
+        gdbus("Preview", "int32 250")                  # acima do máximo: limitado a 100
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 100, 10), "acima de 100% é limitado a 100%")
         gdbus("Preview", "int32 -1")
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
-        write_config(CONFIG.replace("windows_level = 50", "windows_level = 170"))
+        write_config(CONFIG.replace("windows_level = 0", "windows_level = 80"))
         gdbus("Reload")
-        check(wait_for(lambda: level_of(state()["DP-1"]) == 170, 10), "nível do desktop em 170%")
+        check(wait_for(lambda: level_of(state()["DP-1"]) == 80, 10), "nível do desktop em 80%")
         write_config(CONFIG)
         gdbus("Reload")
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
-        r = subprocess.run([BIN, "set", "DP-1", "200"], env=env, capture_output=True, text=True)
-        check(r.returncode == 0 and level_of(state()["DP-1"]) == 200, "CLI: set DP-1 200")
-        r = subprocess.run([BIN, "set", "DP-1", "201"], env=env, capture_output=True, text=True)
-        check(r.returncode != 0, "CLI: 201 é rejeitado")
+        r = subprocess.run([BIN, "set", "DP-1", "100"], env=env, capture_output=True, text=True)
+        check(r.returncode == 0 and level_of(state()["DP-1"]) == 100, "CLI: set DP-1 100")
+        r = subprocess.run([BIN, "set", "DP-1", "101"], env=env, capture_output=True, text=True)
+        check(r.returncode != 0, "CLI: 101 é rejeitado")
         subprocess.run([BIN, "reset"], env=env, capture_output=True)
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
 
-        print("== HDR com a barra acima de 100% (limite do KDE)")
+        print("== HDR: a barra inteira trabalha, de 0% (valor do usuário) a 100% (máximo do KDE)")
         set_display(hdr=True, wcg=True)
-        window("vivid")                                # 200% no HDR
+        window("vivid")                                # 100% no HDR
         check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == 100, 10),
-              "HDR: 200% da barra = 100% de intensidade de cor (máximo do KDE)")
+              "HDR: 100% da barra = 100% de intensidade de cor (máximo do KDE)")
+        window("firefox")
+        wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 10)
+        for bar, want in ((25, 40), (50, 60), (75, 80)):   # 20 + 80 * bar/100
+            gdbus("Preview", str(bar))
+            check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == want, 10),
+                  f"HDR: {bar}% da barra = {want}% de intensidade de cor (cresce ao longo da barra)")
+        gdbus("Preview", "int32 -1")
+        check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 10), "HDR: fim do preview devolve o valor do usuário")
+        window("vivid")
+        wait_for(lambda: state()["DP-1"]["sdrGamut"] == 100, 10)
         check(not is_ours(state()["DP-1"]), "HDR: nenhum perfil ICC é aplicado")
         window("firefox")
         check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 10), "HDR: valor original volta")
@@ -435,7 +467,7 @@ def main():
         check(state()["DP-1"]["source"] == "sRGB", "fonte de cor original")
 
         print("== recuperação de sessão interrompida (perfil nosso já aplicado)")
-        subprocess.run([BIN, "set", "DP-1", "70"], env=env, check=True, capture_output=True)
+        subprocess.run([BIN, "set", "DP-1", "40"], env=env, check=True, capture_output=True)
         check(is_ours(state()["DP-1"]), "pré-condição: DP-1 ficou com perfil (simula crash)")
         daemon = subprocess.Popen([BIN, "--minimized"], env=env, stdout=log, stderr=subprocess.STDOUT)
         check(wait_for(lambda: not is_ours(state()["DP-1"]), 15), "novo daemon limpa o perfil antigo ao iniciar")
@@ -443,13 +475,13 @@ def main():
         daemon.wait(timeout=20)
 
         print("== CLI")
-        r = subprocess.run([BIN, "set", "HDMI-A-1", "85"], env=env, capture_output=True, text=True)
+        r = subprocess.run([BIN, "set", "HDMI-A-1", "50"], env=env, capture_output=True, text=True)
         check(r.returncode == 0 and is_ours(state()["HDMI-A-1"]), "set aplica nível manual")
         r = subprocess.run([BIN, "reset"], env=env, capture_output=True, text=True)
         check(r.returncode == 0 and not is_ours(state()["HDMI-A-1"]), "reset remove o vibrance")
-        r = subprocess.run([BIN, "set", "DP-1", "30"], env=env, capture_output=True, text=True)
+        r = subprocess.run([BIN, "set", "DP-1", "101"], env=env, capture_output=True, text=True)
         check(r.returncode != 0, "nível fora da faixa é rejeitado")
-        r = subprocess.run([BIN, "set", "XX-9", "70"], env=env, capture_output=True, text=True)
+        r = subprocess.run([BIN, "set", "XX-9", "40"], env=env, capture_output=True, text=True)
         check(r.returncode != 0, "monitor inexistente é rejeitado")
     finally:
         for p in (daemon, kwin):

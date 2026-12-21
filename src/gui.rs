@@ -245,13 +245,13 @@ impl App {
                 }
             });
             ui.label(
-                RichText::new("50% = cores normais; 100% = saturação 2x; 200% = 4x (cores já saturadas cortam).")
+                RichText::new("0% = cores normais do monitor; 100% = saturação máxima (cores já saturadas cortam).")
                     .small()
                     .weak(),
             );
             if self.hdr_active() {
                 ui.label(
-                    RichText::new("HDR ligado: o KDE limita a intensidade de cor, então acima de 100% a barra não aumenta mais o efeito.")
+                    RichText::new("HDR ligado: o máximo é o gamut nativo do monitor (limite da intensidade de cor do KDE).")
                         .small()
                         .color(Color32::from_rgb(200, 160, 60)),
                 );
@@ -303,7 +303,7 @@ impl App {
                     let p = AppProfile {
                         name: String::new(),
                         process: String::new(),
-                        level: 75,
+                        level: 20,
                         change_resolution: false,
                         resolution: None,
                     };
@@ -446,7 +446,7 @@ impl App {
             let p = AppProfile {
                 name,
                 process: procinfo::suggested_process(&w),
-                level: 75,
+                level: 20,
                 change_resolution: false,
                 resolution: None,
             };
@@ -460,7 +460,6 @@ impl App {
     fn editor_window(&mut self, ctx: &egui::Context) {
         let resolutions = self.resolutions();
         let never = self.cfg.never_switch_resolution;
-        let self_hdr = self.hdr_active();
         let Some(ed) = &mut self.editor else { return };
         let mut open = true;
         let mut save = false;
@@ -486,13 +485,7 @@ impl App {
                     ui.end_row();
                 });
                 ui.label(RichText::new("Mover o controle mostra o efeito ao vivo no monitor.").small().weak());
-                if self_hdr && ed.profile.level > crate::config::LEVEL_HDR_FULL {
-                    ui.label(
-                        RichText::new("HDR ligado: acima de 100% o efeito não aumenta (limite do KDE).")
-                            .small()
-                            .color(Color32::from_rgb(200, 160, 60)),
-                    );
-                }
+
                 ui.separator();
                 ui.checkbox(&mut ed.profile.change_resolution, "Trocar a resolução ao entrar no jogo")
                     .on_hover_text("Para jogos em janela ou sem bordas. Jogos em tela cheia já escolhem a própria resolução.");
@@ -700,26 +693,27 @@ mod demo {
         let (cmd_tx, _cmd_rx) = tmpsc::unbounded_channel();
         let (_msg_tx, msg_rx) = mpsc::channel();
         let cfg = Config {
+            scale: 2,
             enabled: true,
-            windows_level: 55,
+            windows_level: 5,
             affect_primary_only: false,
             never_switch_resolution: false,
             apps: vec![
-                profile("Counter-Strike 2", "cs2", 80, None),
-                profile("Apex Legends", "r5apex_dx12", 70, None),
-                profile("Elden Ring", "eldenring", 65, Some((1920, 1080, 144))),
-                profile("Valorant", "VALORANT-Win64-Shipping", 85, None),
+                profile("Counter-Strike 2", "cs2", 40, None),
+                profile("Apex Legends", "r5apex_dx12", 30, None),
+                profile("Elden Ring", "eldenring", 25, Some((1920, 1080, 144))),
+                profile("Valorant", "VALORANT-Win64-Shipping", 55, None),
             ],
         };
         let status = Status {
             enabled: true,
             kwin_connected: true,
             active_app: Some("Counter-Strike 2".into()),
-            active_level: 80,
-            windows_level: 55,
+            active_level: 40,
+            windows_level: 5,
             outputs: vec![OutputStatus {
                 name: "DP-1".into(),
-                level: 80,
+                level: 40,
                 primary: true,
                 via: Some("icc".into()),
                 unsupported: None,
