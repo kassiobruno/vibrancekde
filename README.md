@@ -129,11 +129,18 @@ Configuração: `~/.config/vibrance-kde/config.toml`.
 - **Substitui o perfil ICC do monitor enquanto o vibrance está ativo.** O estado original
   (fonte de cor, perfil, modo de energia) é guardado e restaurado depois. Se você usa um perfil
   calibrado, ele volta ao sair do jogo, mas não vale durante o jogo.
-- O vibrance exige o modo de cor **"preferir precisão"** do KWin, que adiciona uma passada de
+- No modo SDR o vibrance exige o modo de cor **"preferir precisão"** do KWin, que adiciona uma passada de
   tela cheia por quadro. Em uma GPU como a RX 7900 XTX o custo deve ser desprezível.
 - Como nos drivers do Windows, a matriz é linear: cores já saturadas cortam em valores altos.
   Para a maioria dos jogos, 60-80% é um bom ponto.
-- Monitores em modo HDR não foram considerados.
+- **HDR:** com o HDR ligado o KWin ignora o perfil ICC do modo SDR, então o vibrance passa a usar a
+  "intensidade de cor" (*sRGB color intensity*) das configurações de tela do KDE. O nível 50% mantém o
+  valor que você já tinha e 100% leva a 100%. O efeito é limitado ao gamut nativo do monitor, então
+  não equivale exatamente ao "2x" do modo SDR. Ligar ou desligar o HDR com o jogo aberto é percebido
+  em até 10 segundos (um `kscreen-doctor -j` leve, só enquanto há vibrance aplicado ou um jogo em foco).
+- **Gama ampla (WCG) sem HDR:** o KWin descarta perfis ICC nesse modo e não informa o valor original
+  da intensidade de cor. O programa não altera o monitor e a janela avisa o motivo. Ative o HDR ou
+  desative a gama ampla.
 - O monitor precisa aceitar perfil ICC (`vibrance-kde list-outputs` informa).
 
 ## O que foi e o que não foi verificado

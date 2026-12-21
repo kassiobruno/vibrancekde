@@ -58,7 +58,10 @@ async fn cmd_set(output: &str, level: u8) -> Result<()> {
         .iter()
         .find(|o| o.name == output)
         .with_context(|| format!("monitor '{output}' não encontrado (use list-outputs)"))?;
-    let (args, profile) = kscreen::level_args(&out.name, level, &out.color)?;
+    if let kscreen::Method::Unsupported(why) = out.method() {
+        bail!("{output}: {why}");
+    }
+    let (args, profile) = kscreen::level_args(&out.name, level, &out.color, out.via(), None)?;
     kscreen::apply(args).await?;
     kscreen::cleanup_profiles(&out.name, profile.as_deref());
     println!("{output}: nível {level}% aplicado");
@@ -70,6 +73,11 @@ async fn cmd_reset() -> Result<()> {
     let mut args = Vec::new();
     for o in outs.iter().filter(|o| o.stale_profile) {
         args.extend(kscreen::restore_args(&o.name, &kscreen::ColorState::neutral()));
+    }
+    // com HDR a "intensidade de cor" original só existe no estado guardado pelo daemon;
+    // `reset` não adivinha esse valor, então apenas avisa
+    for o in outs.iter().filter(|o| o.hdr) {
+        println!("{}: HDR ativo; ajuste a \"intensidade de cor\" em Configurações de Tela se necessário", o.name);
     }
     kscreen::apply(args).await?;
     for o in &outs {
@@ -83,11 +91,15 @@ async fn cmd_list() -> Result<()> {
     for o in kscreen::list_outputs().await? {
         let cur = o.current_mode().map(|m| m.resolution().to_string()).unwrap_or_default();
         println!(
-            "{}{}  atual: {}  perfil ICC: {}",
+            "{}{}  atual: {}  vibrance: {}",
             o.name,
             if o.primary { " (principal)" } else { "" },
             cur,
-            if o.color_capable { "suportado" } else { "NÃO suportado" }
+            match o.method() {
+                kscreen::Method::Use(kscreen::Via::Icc) => "suportado (perfil ICC)".to_string(),
+                kscreen::Method::Use(kscreen::Via::Gamut) => "suportado (HDR: intensidade de cor)".to_string(),
+                kscreen::Method::Unsupported(why) => format!("NÃO suportado: {why}"),
+            }
         );
         for m in &o.modes {
             println!("    {}", m.resolution());

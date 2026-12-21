@@ -1,5 +1,15 @@
 # Changelog
 
+## Não lançado
+
+- **HDR:** com o HDR do KDE ligado a saturação não funcionava, porque o KWin ignora o perfil ICC do
+  modo SDR e usa um par de propriedades separado para HDR. Agora, com o HDR ligado, o vibrance usa a
+  "intensidade de cor" nativa do KDE (`sdrGamut`), e o valor original do usuário é guardado e
+  restaurado ao sair do jogo, ao encerrar o app e depois de uma queda.
+- Ligar ou desligar o HDR com o jogo aberto é percebido sozinho e troca de método.
+- Gama ampla (WCG) sem HDR: o KWin descarta perfis ICC, então o programa não altera o monitor e a
+  janela e o `list-outputs` explicam o motivo.
+
 ## 0.1.2
 
 - **Correção:** depois de abrir o programa pela primeira vez na sessão ou de reiniciar o PC, o

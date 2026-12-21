@@ -33,6 +33,7 @@ PATH = "/io/github/vibrance_kde"
 IFACE = "io.github.vibrance_kde.Daemon"
 
 failures = []
+USER_GAMUT = 20  # valor de 'intensidade de cor' que o usuário já tinha (fake)
 
 
 def check(cond, msg):
@@ -77,8 +78,26 @@ def level_of(o):
 
 
 def effective(o):
-    """Saturação realmente ativa no KWin: fonte ICC E perfil carregado em memória."""
+    """Saturação realmente ativa no KWin pelo perfil ICC: fonte ICC E perfil carregado,
+    e só quando o KWin de fato usa o perfil SDR (sem HDR e sem gama ampla)."""
+    if o["hdr"] or o["wcg"]:
+        return False
     return o["source"] == "ICC" and o["loaded"] and o["iccProfilePath"] != ""
+
+
+def gamut_active(o):
+    """Intensidade de cor acima do valor do usuário, com o HDR ligado."""
+    return o["hdr"] and o["sdrGamut"] > USER_GAMUT
+
+
+def set_display(output="DP-1", **kw):
+    """Liga/desliga HDR e gama ampla no estado do fake (como o usuário faria no Plasma)."""
+    path = os.path.join(FAKE_DIR, "state.json")
+    st = json.load(open(path))
+    for out in st["outputs"]:
+        if out["name"] == output:
+            out.update(kw)
+    json.dump(st, open(path, "w"))
 
 
 def is_ours(o):
@@ -139,7 +158,8 @@ def main():
     write_config(CONFIG)
 
     env = dict(os.environ, HOME=HOME, FAKE_KSCREEN_DIR=FAKE_DIR,
-               PATH=BINDIR + os.pathsep + os.environ["PATH"], RUST_LOG="debug")
+               PATH=BINDIR + os.pathsep + os.environ["PATH"], RUST_LOG="debug",
+               VIBRANCE_KDE_DISPLAY_POLL_SECS="1")
     for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "APPIMAGE"):
         env.pop(var, None)
 
@@ -281,6 +301,73 @@ def main():
               "após reiniciar, o jogo abre com o vibrance já ativo (sem precisar mexer na barra)")
         window("firefox")
         wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+
+        print("== HDR ligado: vibrance pela intensidade de cor (sdrGamut)")
+        window("firefox")
+        write_config(CONFIG)
+        gdbus("Reload")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+        set_display(hdr=True, wcg=True)               # o usuário liga o HDR no Plasma
+        window("cs2")                                  # jogo com 80%
+        check(wait_for(lambda: gamut_active(state()["DP-1"]), 10), "HDR: intensidade de cor aplicada")
+        check(state()["DP-1"]["sdrGamut"] == 68, "80% = 20 + (100-20)*0,6 = 68% de intensidade de cor")
+        check(not is_ours(state()["DP-1"]), "HDR: nenhum perfil ICC é aplicado (o KWin o ignoraria)")
+        check(state()["DP-1"]["source"] == "sRGB", "HDR: o perfil ICC do SDR não é tocado")
+        window("firefox")
+        check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 10),
+              "HDR: o valor original da intensidade de cor volta ao sair do jogo")
+
+        print("== HDR ligado com o jogo já aberto (atalho de HDR do Plasma)")
+        set_display(hdr=False, wcg=False)
+        window("cs2")
+        check(wait_for(lambda: effective(state()["DP-1"]), 10), "SDR: perfil ICC efetivo")
+        set_display(hdr=True, wcg=True)               # liga o HDR SEM trocar o foco
+        check(wait_for(lambda: gamut_active(state()["DP-1"]), 15),
+              "o app percebe o HDR e passa para a intensidade de cor sozinho")
+        check(wait_for(lambda: state()["DP-1"]["source"] == "sRGB", 5), "e desfaz o perfil ICC que ficou para trás")
+        set_display(hdr=False, wcg=False)             # desliga o HDR, jogo ainda aberto
+        check(wait_for(lambda: effective(state()["DP-1"]), 15), "ao desligar o HDR volta ao perfil ICC")
+        check(state()["DP-1"]["sdrGamut"] == USER_GAMUT, "e devolve a intensidade de cor original")
+        window("firefox")
+        wait_for(lambda: not is_ours(state()["DP-1"]), 10)
+
+        print("== gama ampla sem HDR: o KWin ignora o ICC, então o app não mexe no monitor")
+        set_display(hdr=False, wcg=True)
+        before = open(os.path.join(FAKE_DIR, "calls.log")).read().count("\n")
+        window("cs2")
+        time.sleep(2)
+        after_calls = open(os.path.join(FAKE_DIR, "calls.log")).read().splitlines()[before:]
+        mutating = [c for c in after_calls if c.startswith("output.")]
+        check(mutating == [], "nenhuma alteração enviada ao monitor com WCG sem HDR")
+        out = gdbus("Status").stdout.replace("\\", "")
+        check("Gama ampla" in out and "unsupported" in out, "o status informa por que não há vibrance")
+        set_display(hdr=False, wcg=False)
+        window("firefox")
+        time.sleep(1)
+
+        print("== queda do app com a intensidade de cor aplicada (HDR)")
+        set_display(hdr=True, wcg=True)
+        window("cs2")
+        wait_for(lambda: gamut_active(state()["DP-1"]), 10)
+        daemon.kill(); daemon.wait()                   # morreu sem restaurar
+        check(gamut_active(state()["DP-1"]), "pré-condição: intensidade de cor ficou alterada")
+        daemon = subprocess.Popen([BIN, "--minimized"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        check(wait_for(lambda: state()["DP-1"]["sdrGamut"] == USER_GAMUT, 15),
+              "o novo daemon restaura a intensidade de cor original ao iniciar")
+        set_display(hdr=False, wcg=False)
+
+        print("== encerramento com HDR ligado restaura a intensidade de cor")
+        set_display(hdr=True, wcg=True)
+        wait_for(lambda: gdbus("Status").returncode == 0, 10)
+        window("cs2")
+        wait_for(lambda: gamut_active(state()["DP-1"]), 10)
+        daemon.send_signal(signal.SIGTERM)
+        daemon.wait(timeout=20)
+        check(state()["DP-1"]["sdrGamut"] == USER_GAMUT, "SIGTERM devolve a intensidade de cor original")
+        set_display(hdr=False, wcg=False)
+        daemon = subprocess.Popen([BIN, "--minimized"], env=env, stdout=log, stderr=subprocess.STDOUT)
+        wait_for(lambda: gdbus("Status").returncode == 0, 10)
+        wait_for(lambda: '"kwin_connected":true' in gdbus("Status").stdout.replace(" ", ""), 10)
 
         print("== encerramento limpo restaura os monitores")
         window("cs2")

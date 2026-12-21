@@ -356,12 +356,14 @@ impl App {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Monitores").strong());
             for o in &st.outputs {
-                ui.label(format!(
-                    "{}{} — {}%",
-                    o.name,
-                    if o.primary { " (principal)" } else { "" },
-                    o.level
-                ));
+                let mut line = format!("{}{} — {}%", o.name, if o.primary { " (principal)" } else { "" }, o.level);
+                if o.via.as_deref() == Some("gamut") {
+                    line.push_str("  ·  HDR: usando a intensidade de cor do KDE");
+                }
+                ui.label(line);
+                if let Some(why) = &o.unsupported {
+                    ui.colored_label(Color32::from_rgb(200, 160, 60), format!("Sem vibrance neste monitor: {why}"));
+                }
             }
             if let Some(app) = &st.active_app {
                 ui.label(RichText::new(format!("Em foco: {app}")).color(Color32::from_rgb(70, 190, 100)));
@@ -652,6 +654,9 @@ mod demo {
             color: ColorState::neutral(),
             color_capable: true,
             stale_profile: false,
+            hdr: false,
+            wcg: false,
+            sdr_gamut: None,
         }]
     }
 
@@ -686,7 +691,13 @@ mod demo {
             active_app: Some("Counter-Strike 2".into()),
             active_level: 80,
             windows_level: 55,
-            outputs: vec![OutputStatus { name: "DP-1".into(), level: 80, primary: true }],
+            outputs: vec![OutputStatus {
+                name: "DP-1".into(),
+                level: 80,
+                primary: true,
+                via: Some("icc".into()),
+                unsupported: None,
+            }],
             error: None,
         };
         // sem animações: a captura não pode pegar janelas ainda surgindo

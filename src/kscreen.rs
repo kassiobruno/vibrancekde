@@ -27,13 +27,38 @@ pub struct ColorState {
     pub source: Option<String>,
     pub icc_path: String,
     pub power: Power,
+    /// "Intensidade de cor" (`sdrGamut`, 0 a 100) original, quando o HDR está ligado.
+    #[serde(default)]
+    pub sdr_gamut: Option<u8>,
 }
 
 impl ColorState {
     /// Estado "sem nada nosso": sRGB, sem perfil, modo eficiência.
     pub fn neutral() -> Self {
-        Self { source: Some("sRGB".into()), icc_path: String::new(), power: Power::Efficiency }
+        Self {
+            source: Some("sRGB".into()),
+            icc_path: String::new(),
+            power: Power::Efficiency,
+            sdr_gamut: None,
+        }
     }
+}
+
+/// Como o vibrance é aplicado num monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Via {
+    /// Perfil ICC com tabela 3D (modo SDR).
+    Icc,
+    /// "Intensidade de cor" nativa do KDE (`sdrGamut`), usada com o HDR ligado.
+    Gamut,
+}
+
+/// Método disponível para um monitor no estado atual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Method {
+    Use(Via),
+    /// Não há como aplicar; o texto explica o motivo.
+    Unsupported(&'static str),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,9 +86,49 @@ pub struct OutputInfo {
     pub color_capable: bool,
     /// Nosso perfil ICC ainda está ativo (sessão anterior interrompida).
     pub stale_profile: bool,
+    /// HDR ligado neste monitor.
+    pub hdr: bool,
+    /// Gama ampla (WCG) ligada neste monitor.
+    pub wcg: bool,
+    /// "Intensidade de cor" atual (só é informada pelo KDE com o HDR ligado).
+    pub sdr_gamut: Option<u8>,
 }
 
 impl OutputInfo {
+    /// Escolhe como aplicar o vibrance, conforme HDR/gama ampla.
+    ///
+    /// * HDR ligado: o KWin ignora o perfil ICC "SDR" e usa o par `hdr*`, cujo perfil
+    ///   redefine as luminâncias da tela. O jeito suportado é a "intensidade de cor".
+    /// * Gama ampla sem HDR: o KWin descarta o perfil ICC e o valor original da
+    ///   intensidade de cor não é legível, então não há como aplicar nem restaurar.
+    pub fn method(&self) -> Method {
+        if self.hdr {
+            if self.sdr_gamut.is_some() {
+                Method::Use(Via::Gamut)
+            } else {
+                Method::Unsupported(
+                    "HDR ativo, mas este Plasma não informa a \"intensidade de cor\" (sdrGamut)",
+                )
+            }
+        } else if self.wcg {
+            Method::Unsupported(
+                "Gama ampla (WCG) ativa sem HDR: o KWin ignora perfis ICC nesse modo. \
+                 Ative o HDR ou desative a gama ampla.",
+            )
+        } else if !self.color_capable {
+            Method::Unsupported("monitor sem suporte a perfil ICC")
+        } else {
+            Method::Use(Via::Icc)
+        }
+    }
+
+    pub fn via(&self) -> Option<Via> {
+        match self.method() {
+            Method::Use(v) => Some(v),
+            Method::Unsupported(_) => None,
+        }
+    }
+
     pub fn current_mode(&self) -> Option<&ModeInfo> {
         self.modes.iter().find(|m| m.id == self.current_mode_id)
     }
@@ -109,6 +174,10 @@ struct JsonOutput {
     modes: Vec<JsonMode>,
     #[serde(default, rename = "iccProfilePath")]
     icc_profile_path: String,
+    #[serde(default)]
+    hdr: bool,
+    #[serde(default)]
+    wcg: bool,
 }
 
 fn id_string(v: &serde_json::Value) -> String {
@@ -125,6 +194,8 @@ pub struct TextColor {
     pub source: Option<String>,
     pub power: Option<Power>,
     pub capable: bool,
+    /// "SDR gamut wideness: N%" (só aparece com o HDR ligado).
+    pub sdr_gamut: Option<u8>,
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -166,6 +237,10 @@ pub fn parse_text_colors(text: &str) -> Vec<(String, TextColor)> {
                     c.capable = true;
                     c.source = Some(v.to_string());
                 }
+            }
+        } else if let Some(v) = line.strip_prefix("SDR gamut wideness:") {
+            if let Some((_, c)) = result.last_mut() {
+                c.sdr_gamut = v.trim().trim_end_matches('%').trim().parse::<f64>().ok().map(|n| n.round().clamp(0.0, 100.0) as u8);
             }
         } else if let Some(v) = line.strip_prefix("Color power preference:") {
             if let Some((_, c)) = result.last_mut() {
@@ -209,14 +284,16 @@ pub fn parse_outputs(json: &str, text: &str) -> Result<Vec<OutputInfo>> {
             .map_or(true, |s| s.eq_ignore_ascii_case("ICC"));
         let stale = ours && source_is_icc;
         // Se o perfil é nosso (ex.: crash anterior ou resto de uma sessão), o "original" é neutro.
+        let sdr_gamut = tc.as_ref().and_then(|c| c.sdr_gamut);
         let color = if ours {
-            ColorState::neutral()
+            ColorState { sdr_gamut, ..ColorState::neutral() }
         } else {
             let tc = tc.clone().unwrap_or_default();
             ColorState {
                 source: tc.source,
                 icc_path: o.icc_profile_path.clone(),
                 power: tc.power.unwrap_or(Power::Efficiency),
+                sdr_gamut,
             }
         };
         // Sem texto para comparar, assume que o monitor aceita ICC (o JSON só traz
@@ -230,6 +307,9 @@ pub fn parse_outputs(json: &str, text: &str) -> Result<Vec<OutputInfo>> {
             color,
             color_capable: capable,
             stale_profile: stale,
+            hdr: o.hdr,
+            wcg: o.wcg,
+            sdr_gamut,
         });
     }
     Ok(out)
@@ -266,6 +346,25 @@ pub async fn apply(args: Vec<String>) -> Result<()> {
     }
     log::debug!("kscreen-doctor {}", args.join(" "));
     run_doctor(&args).await.map(|_| ())
+}
+
+/// Assinatura leve do modo de exibição (monitor, HDR, gama ampla), lida só do JSON.
+/// Serve para perceber que o HDR foi ligado/desligado com o jogo aberto.
+pub async fn display_signature() -> Result<Vec<(String, bool, bool)>> {
+    let json = run_doctor(&["-j".to_string()]).await?;
+    signature_from_json(&json)
+}
+
+pub fn signature_from_json(json: &str) -> Result<Vec<(String, bool, bool)>> {
+    let root: JsonRoot = serde_json::from_str(json).context("JSON do kscreen-doctor inválido")?;
+    let mut sig: Vec<_> = root
+        .outputs
+        .into_iter()
+        .filter(|o| o.enabled && o.connected)
+        .map(|o| (o.name, o.hdr, o.wcg))
+        .collect();
+    sig.sort();
+    Ok(sig)
 }
 
 pub async fn list_outputs() -> Result<Vec<OutputInfo>> {
@@ -359,25 +458,71 @@ fn power_arg(p: Power) -> &'static str {
     }
 }
 
-/// Argumentos para aplicar `level` num monitor, e o perfil criado (se houver).
-/// No nível neutro restaura o estado original e não cria perfil.
+/// Valor de `sdrGamut` (0 a 100) para um nível do vibrance.
+///
+/// O nível neutro (50) devolve o valor original do usuário e o máximo (100) vai a 100%,
+/// interpolando entre os dois.
+pub fn gamut_percent(original: u8, level: u8) -> u8 {
+    let original = f64::from(original.min(100));
+    let t = f64::from(level.clamp(LEVEL_NEUTRAL, 100) - LEVEL_NEUTRAL) / f64::from(100 - LEVEL_NEUTRAL);
+    (original + (100.0 - original) * t).round().clamp(0.0, 100.0) as u8
+}
+
+/// Desfaz o que `via` aplicou, devolvendo o estado original do monitor.
+pub fn undo_args(output: &str, original: &ColorState, via: Via) -> Vec<String> {
+    match via {
+        Via::Icc => restore_args(output, original),
+        Via::Gamut => original
+            .sdr_gamut
+            .map(|g| vec![format!("output.{output}.sdrGamut.{g}")])
+            .unwrap_or_default(),
+    }
+}
+
+/// Argumentos para aplicar `level` num monitor, e o perfil ICC criado (se houver).
+///
+/// * `via`: método disponível agora (`None` se o monitor não suporta nenhum).
+/// * `prev`: método que já está aplicado (se houver); é desfeito antes de trocar de método.
+///
+/// No nível neutro só desfaz o que estiver aplicado.
 pub fn level_args(
     output: &str,
     level: u8,
     original: &ColorState,
+    via: Option<Via>,
+    prev: Option<Via>,
 ) -> Result<(Vec<String>, Option<PathBuf>)> {
+    let mut args = Vec::new();
     if level <= LEVEL_NEUTRAL {
-        return Ok((restore_args(output, original), None));
+        if let Some(p) = prev {
+            args.extend(undo_args(output, original, p));
+        }
+        return Ok((args, None));
     }
-    let path = create_profile(output, level)?;
-    // O KWin só executa o shader ICC (a tabela 3D) em "preferir precisão"; em
-    // "eficiência" ele manda só uma curva 1D ao hardware e ignora a tabela.
-    let args = vec![
-        format!("output.{output}.iccprofile.{}", path.display()),
-        format!("output.{output}.colorProfileSource.ICC"),
-        format!("output.{output}.colorPowerTradeoff.preferAccuracy"),
-    ];
-    Ok((args, Some(path)))
+    let via = via.ok_or_else(|| anyhow!("o monitor {output} não tem um método de vibrance disponível"))?;
+    if let Some(p) = prev {
+        if p != via {
+            args.extend(undo_args(output, original, p));
+        }
+    }
+    match via {
+        Via::Icc => {
+            let path = create_profile(output, level)?;
+            // O KWin só executa o shader ICC (a tabela 3D) em "preferir precisão"; em
+            // "eficiência" ele manda só uma curva 1D ao hardware e ignora a tabela.
+            args.push(format!("output.{output}.iccprofile.{}", path.display()));
+            args.push(format!("output.{output}.colorProfileSource.ICC"));
+            args.push(format!("output.{output}.colorPowerTradeoff.preferAccuracy"));
+            Ok((args, Some(path)))
+        }
+        Via::Gamut => {
+            let original_gamut = original.sdr_gamut.ok_or_else(|| {
+                anyhow!("valor original da intensidade de cor de {output} desconhecido")
+            })?;
+            args.push(format!("output.{output}.sdrGamut.{}", gamut_percent(original_gamut, level)));
+            Ok((args, None))
+        }
+    }
 }
 
 pub fn restore_args(output: &str, original: &ColorState) -> Vec<String> {
@@ -456,6 +601,7 @@ mod tests {
             source: Some("ICC".into()),
             icc_path: "/home/u/cal.icc".into(),
             power: Power::Accuracy,
+            sdr_gamut: None,
         };
         let a = restore_args("DP-1", &st);
         assert_eq!(a[0], "output.DP-1.iccprofile./home/u/cal.icc");
@@ -466,9 +612,110 @@ mod tests {
         assert!(n[0].ends_with("colorProfileSource.sRGB"));
     }
 
+    // ------------------------------------------------------------- HDR ----
+
+    const JSON_HDR: &str = r#"{"outputs":[
+      {"id":1,"name":"DP-1","enabled":true,"connected":true,"priority":1,
+       "currentModeId":"1","iccProfilePath":"","hdr":true,"wcg":true,"modes":[]},
+      {"id":2,"name":"HDMI-A-1","enabled":true,"connected":true,"priority":2,
+       "currentModeId":"1","iccProfilePath":"","hdr":false,"wcg":true,"modes":[]},
+      {"id":3,"name":"DP-2","enabled":true,"connected":true,"priority":3,
+       "currentModeId":"1","iccProfilePath":"","hdr":false,"wcg":false,"modes":[]}
+    ]}"#;
+
+    const TEXT_HDR: &str = "Output: 1 DP-1 enabled connected priority 1 DisplayPort\n\
+        \tHDR: enabled\n\
+        \t\tSDR brightness: 203 nits\n\
+        \t\tSDR gamut wideness: 20%\n\
+        \t\tHDR color profile source: EDID\n\
+        \tWide Color Gamut: enabled\n\
+        \tColor profile source: sRGB\n\
+        \tColor power preference: prefer efficiency and performance\n\
+        Output: 2 HDMI-A-1 enabled connected priority 2 HDMI\n\
+        \tHDR: disabled\n\
+        \tWide Color Gamut: enabled\n\
+        \tColor profile source: sRGB\n\
+        \tColor power preference: prefer efficiency and performance\n\
+        Output: 3 DP-2 enabled connected priority 3 DisplayPort\n\
+        \tHDR: disabled\n\
+        \tWide Color Gamut: disabled\n\
+        \tColor profile source: sRGB\n\
+        \tColor power preference: prefer efficiency and performance\n";
+
+    #[test]
+    fn hdr_output_uses_gamut_and_reads_current_value() {
+        let outs = parse_outputs(JSON_HDR, TEXT_HDR).unwrap();
+        assert!(outs[0].hdr && outs[0].wcg);
+        assert_eq!(outs[0].sdr_gamut, Some(20));
+        assert_eq!(outs[0].color.sdr_gamut, Some(20));
+        assert_eq!(outs[0].method(), Method::Use(Via::Gamut));
+    }
+
+    #[test]
+    fn wcg_without_hdr_is_unsupported_and_sdr_uses_icc() {
+        let outs = parse_outputs(JSON_HDR, TEXT_HDR).unwrap();
+        assert!(matches!(outs[1].method(), Method::Unsupported(_)));
+        assert_eq!(outs[1].via(), None);
+        assert_eq!(outs[2].method(), Method::Use(Via::Icc));
+    }
+
+    #[test]
+    fn hdr_without_readable_gamut_is_unsupported() {
+        // Plasma sem a linha "SDR gamut wideness": não há valor original para restaurar
+        let text = TEXT_HDR.replace("\t\tSDR gamut wideness: 20%\n", "");
+        let outs = parse_outputs(JSON_HDR, &text).unwrap();
+        assert!(matches!(outs[0].method(), Method::Unsupported(_)));
+    }
+
+    #[test]
+    fn gamut_percent_interpolates_from_original_to_full() {
+        assert_eq!(gamut_percent(20, 50), 20); // neutro = valor do usuário
+        assert_eq!(gamut_percent(20, 100), 100);
+        assert_eq!(gamut_percent(20, 75), 60);
+        assert_eq!(gamut_percent(0, 80), 60);
+        assert_eq!(gamut_percent(100, 80), 100);
+        assert_eq!(gamut_percent(20, 0), 20); // abaixo do neutro não reduz
+    }
+
+    #[test]
+    fn gamut_args_and_undo() {
+        let orig = ColorState { sdr_gamut: Some(20), ..ColorState::neutral() };
+        let (a, p) = level_args("DP-1", 80, &orig, Some(Via::Gamut), None).unwrap();
+        assert_eq!(a, vec!["output.DP-1.sdrGamut.68".to_string()]);
+        assert!(p.is_none());
+        // neutro desfaz para o valor original
+        let (a, _) = level_args("DP-1", 50, &orig, Some(Via::Gamut), Some(Via::Gamut)).unwrap();
+        assert_eq!(a, vec!["output.DP-1.sdrGamut.20".to_string()]);
+        // sem original conhecido não aplica (não dá para restaurar depois)
+        let none = ColorState::neutral();
+        assert!(level_args("DP-1", 80, &none, Some(Via::Gamut), None).is_err());
+    }
+
+    #[test]
+    fn switching_method_undoes_the_previous_one_first() {
+        let orig = ColorState { sdr_gamut: Some(20), ..ColorState::neutral() };
+        // estava com ICC e o HDR foi ligado: restaura o ICC e aplica a intensidade de cor
+        let (a, _) = level_args("DP-1", 80, &orig, Some(Via::Gamut), Some(Via::Icc)).unwrap();
+        assert!(a[0].ends_with("colorProfileSource.sRGB"));
+        assert!(a.last().unwrap().ends_with("sdrGamut.68"));
+        // estava com intensidade de cor e o HDR foi desligado: volta o valor e aplica o ICC
+        let (a, p) = level_args("DP-1", 80, &orig, Some(Via::Icc), Some(Via::Gamut)).unwrap();
+        assert_eq!(a[0], "output.DP-1.sdrGamut.20");
+        assert!(a.iter().any(|x| x.contains("iccprofile")));
+        assert!(p.is_some());
+        let _ = std::fs::remove_file(p.unwrap());
+    }
+
+    #[test]
+    fn display_signature_tracks_hdr() {
+        let sig = signature_from_json(JSON_HDR).unwrap();
+        assert_eq!(sig[0], ("DP-1".to_string(), true, true));
+        assert_eq!(sig[2], ("HDMI-A-1".to_string(), false, true));
+    }
+
     #[test]
     fn neutral_level_restores_instead_of_profile() {
-        let (a, p) = level_args("DP-1", 50, &ColorState::neutral()).unwrap();
+        let (a, p) = level_args("DP-1", 50, &ColorState::neutral(), Some(Via::Icc), None).unwrap();
         assert!(a.iter().all(|s| !s.contains("iccprofile")));
         assert!(p.is_none());
     }

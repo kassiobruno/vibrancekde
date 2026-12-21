@@ -18,6 +18,12 @@ Regra do KWin que este fake reproduz (verificada no código-fonte do KWin/libksc
   * ao reiniciar a sessão o KWin tenta recarregar o caminho salvo; se o arquivo já
     foi apagado, fica sem perfil carregado ("loaded": false).
 O campo "effective" do estado diz se a saturação está realmente ativa.
+
+Regras de HDR (drm_output.cpp / backendoutput.cpp do KWin):
+  * com HDR ligado o KWin ignora colorProfileSource/iccprofile (o "SDR") e usa o par hdr*;
+  * com gama ampla (WCG) sem HDR o KWin descarta o perfil ICC;
+  * a "intensidade de cor" (sdrGamut) só é informada, e só tem efeito, com o HDR ligado.
+  output.<nome>.sdrGamut.<0-100>   | o estado "hdr"/"wcg" é alterado pelo teste, via state.json
 O estado fica em $FAKE_KSCREEN_DIR/state.json e cada chamada em calls.log.
 """
 import json
@@ -41,7 +47,7 @@ def default_state():
         return {"id": i, "name": name, "enabled": True, "connected": True, "priority": prio,
                 "currentModeId": "1", "modes": modes(), "iccProfilePath": "",
                 "source": "sRGB", "power": "prefer efficiency and performance",
-                "loaded": False}
+                "loaded": False, "hdr": False, "wcg": False, "sdrGamut": 20}
 
     return {"outputs": [out(1, "DP-1", 1), out(2, "HDMI-A-1", 2)]}
 
@@ -69,12 +75,21 @@ def main():
         for o in st["outputs"]:
             j = {k: o[k] for k in ("id", "name", "enabled", "connected", "priority", "currentModeId", "modes")}
             j["iccProfilePath"] = o["iccProfilePath"]
+            j["hdr"] = o["hdr"]
+            j["wcg"] = o["wcg"]
             outs.append(j)
         print(json.dumps({"outputs": outs}))
         return 0
     if args == ["-o"]:
         for o in st["outputs"]:
             print(f"\033[01;32mOutput: \033[0;0m{o['id']} {o['name']} enabled connected priority {o['priority']} DisplayPort")
+            if o["hdr"]:
+                print("\t\033[01;33mHDR: \033[0;0menabled")
+                print("\t\t\033[01;33mSDR brightness: \033[0;0m203 nits")
+                print(f"\t\t\033[01;33mSDR gamut wideness: \033[0;0m{o['sdrGamut']}%")
+            else:
+                print("\t\033[01;33mHDR: \033[0;0mdisabled")
+            print("\t\033[01;33mWide Color Gamut: \033[0;0m" + ("enabled" if o["wcg"] else "disabled"))
             icc = o["iccProfilePath"] or "none"
             print(f"\t\033[01;33mICC profile: \033[0;0m{icc}")
             print(f"\t\033[01;33mColor profile source: \033[0;0m{o['source']}")
@@ -118,6 +133,11 @@ def main():
                 o["power"] = "prefer accuracy"
             else:
                 return 7
+        elif sub == "sdrGamut" and len(ops) == 4:
+            if not ops[3].isdigit() or int(ops[3]) > 100:
+                print("Wrong input: Allowed range for sdr wideness is 0 to 100", file=sys.stderr)
+                return 9
+            o["sdrGamut"] = int(ops[3])
         elif sub == "mode" and len(ops) == 4:
             q = ops[3]
             m = next((m for m in o["modes"]

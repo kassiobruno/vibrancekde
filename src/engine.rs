@@ -6,7 +6,7 @@
 //! * ao encerrar                                -> restaura o estado original
 
 use crate::config::{AppProfile, Config, Resolution, LEVEL_NEUTRAL};
-use crate::kscreen::{self, ColorState, OutputInfo};
+use crate::kscreen::{self, ColorState, Method, OutputInfo, Via};
 use crate::procinfo::{self, WindowInfo};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,12 @@ pub struct OutputStatus {
     pub name: String,
     pub level: u8,
     pub primary: bool,
+    /// Método em uso: "icc" ou "gamut" (intensidade de cor, com HDR).
+    #[serde(default)]
+    pub via: Option<String>,
+    /// Por que o vibrance não funciona neste monitor, se for o caso.
+    #[serde(default)]
+    pub unsupported: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -60,6 +66,8 @@ struct Touched {
     saved_mode: Option<String>,
     /// Arquivo de perfil que o KWin está usando agora (o único que não pode ser apagado).
     profile: Option<std::path::PathBuf>,
+    /// Método de vibrance aplicado agora (para desfazê-lo ao trocar de método ou sair).
+    via: Option<Via>,
 }
 
 #[derive(PartialEq, Clone)]
@@ -83,6 +91,11 @@ pub struct Engine {
     last_key: Option<Key>,
     error: Option<String>,
     status_tx: watch::Sender<Status>,
+    /// (monitor, HDR, gama ampla) vistos na última aplicação, para detectar mudanças.
+    display_sig: Vec<(String, bool, bool)>,
+    /// Monitores cuja "intensidade de cor" nós alteramos e ainda não devolvemos ao usuário.
+    /// Enquanto estiver aqui, o valor lido do monitor não é confiável como "original".
+    gamut_altered: std::collections::HashSet<String>,
 }
 
 fn state_file() -> PathBuf {
@@ -114,24 +127,59 @@ impl Engine {
             last_key: None,
             error: None,
             status_tx,
+            display_sig: Vec::new(),
+            gamut_altered: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Há vibrance aplicado ou um jogo em foco: vale vigiar o HDR/gama ampla.
+    fn watching(&self) -> bool {
+        self.cfg.enabled && (self.active.is_some() || !self.touched.is_empty())
+    }
+
+    /// Reavalia se o HDR ou a gama ampla mudaram (ex.: atalho de HDR do Plasma com o jogo aberto).
+    async fn check_display_mode(&mut self) {
+        match kscreen::display_signature().await {
+            Ok(sig) if sig != self.display_sig => {
+                log::info!("modo de exibição mudou (HDR/gama ampla); reaplicando");
+                self.last_key = None;
+                self.reconcile().await;
+            }
+            Ok(_) => {}
+            Err(e) => log::debug!("checagem do modo de exibição falhou: {e:#}"),
         }
     }
 
     pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Event>) {
         self.reconcile().await;
-        while let Some(first) = rx.recv().await {
+        // Intervalo da vigilância de HDR/gama ampla. A variável existe para os testes
+        // automatizados; no uso normal vale o padrão de 10 s.
+        let secs = std::env::var("VIBRANCE_KDE_DISPLAY_POLL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(10);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await; // o primeiro tick é imediato
+        loop {
+            let first = tokio::select! {
+                ev = rx.recv() => match ev {
+                    Some(ev) => ev,
+                    None => break,
+                },
+                _ = tick.tick(), if self.watching() => {
+                    self.check_display_mode().await;
+                    continue;
+                }
+            };
             let mut shutdown: Option<oneshot::Sender<()>> = None;
             let mut pending = Some(first);
             // junta eventos em rajada (ex.: telas de abertura do jogo) numa só aplicação
-            loop {
-                match pending.take() {
-                    Some(ev) => {
-                        if let Some(done) = self.handle(ev) {
-                            shutdown = Some(done);
-                            break;
-                        }
-                    }
-                    None => break,
+            while let Some(ev) = pending.take() {
+                if let Some(done) = self.handle(ev) {
+                    shutdown = Some(done);
+                    break;
                 }
                 pending = rx.try_recv().ok();
             }
@@ -226,19 +274,32 @@ impl Engine {
 
         // adota monitores que ficaram com perfil nosso de uma sessão interrompida
         let saved = load_saved_originals();
-        for o in outs.iter().filter(|o| o.stale_profile) {
+        for o in &outs {
+            // perfil ICC nosso ainda ativo
+            let stale_icc = o.stale_profile;
+            // intensidade de cor alterada por nós: há original em disco, o HDR está ligado e
+            // o valor atual difere dele
+            let stale_gamut = o.hdr
+                && saved
+                    .get(&o.name)
+                    .and_then(|c| c.sdr_gamut)
+                    .is_some_and(|g| o.sdr_gamut != Some(g));
+            if !(stale_icc || stale_gamut) {
+                continue;
+            }
             self.touched.entry(o.name.clone()).or_insert_with(|| Touched {
                 level: STALE_LEVEL,
                 original: saved.get(&o.name).cloned().unwrap_or_else(ColorState::neutral),
                 saved_mode: None,
                 profile: None,
+                via: Some(if stale_icc { Via::Icc } else { Via::Gamut }),
             });
         }
 
         let enabled = self.cfg.enabled;
         let app = if enabled { self.active.clone() } else { None };
         let primary_only = self.cfg.affect_primary_only;
-        let capable = |o: &&OutputInfo| o.color_capable && (!primary_only || o.primary);
+        let capable = |o: &&OutputInfo| o.via().is_some() && (!primary_only || o.primary);
         let managed: Vec<&OutputInfo> = outs.iter().filter(capable).collect();
 
         // monitor onde o jogo está (ou o principal, se a janela não informou)
@@ -279,6 +340,7 @@ impl Engine {
 
         struct Pending {
             level: Option<u8>,
+            via: Option<Option<Via>>,
             profile: Option<std::path::PathBuf>,
             original: ColorState,
             saved_mode: Option<Option<String>>,
@@ -287,28 +349,42 @@ impl Engine {
         let mut args: Vec<String> = Vec::new();
 
         for o in &outs {
+            let prev = self.touched.get(&o.name).and_then(|t| t.via);
             let cur = self.touched.get(&o.name).map_or(LEVEL_NEUTRAL, |t| t.level);
             let target = want.get(&o.name).copied().unwrap_or(LEVEL_NEUTRAL);
-            let original = self
+            let via = o.via();
+            let mut original = self
                 .touched
                 .get(&o.name)
                 .map(|t| t.original.clone())
                 .unwrap_or_else(|| o.color.clone());
+            // O HDR pode ter sido ligado depois de capturarmos o estado (o KDE só informa a
+            // "intensidade de cor" com o HDR ligado). Enquanto NÃO a tivermos alterado, o valor
+            // lido é o do usuário e deve ser guardado. Depois que alteramos, o valor lido é nosso
+            // e nunca pode virar o "original"; por isso `original` só é completado uma vez.
+            let gamut_untouched_by_us = prev != Some(Via::Gamut) && !self.gamut_altered.contains(&o.name);
+            if original.sdr_gamut.is_none() && gamut_untouched_by_us {
+                original.sdr_gamut = o.sdr_gamut;
+            }
             let mut p = Pending {
                 level: None,
+                via: None,
                 profile: None,
                 original: original.clone(),
                 saved_mode: None,
             };
 
-            if target != cur && o.color_capable {
-                match kscreen::level_args(&o.name, target, &original) {
+            // trocou de método (ex.: HDR ligado no meio da sessão): desfaz o anterior
+            let switched = prev.is_some() && via.is_some() && prev != via;
+            if (target != cur || switched) && (via.is_some() || prev.is_some()) {
+                match kscreen::level_args(&o.name, target, &original, via, prev) {
                     Ok((a, profile)) => {
                         args.extend(a);
                         p.level = Some(target);
+                        p.via = Some(if target > LEVEL_NEUTRAL { via } else { None });
                         p.profile = profile;
                     }
-                    Err(e) => log::error!("perfil ICC de {}: {e:#}", o.name),
+                    Err(e) => log::error!("vibrance em {}: {e:#}", o.name),
                 }
             }
 
@@ -355,10 +431,24 @@ impl Engine {
                 original: p.original.clone(),
                 saved_mode: None,
                 profile: None,
+                via: None,
             });
             if let Some(l) = p.level {
                 entry.level = l;
                 entry.profile = p.profile.clone();
+                // `p.original` pode ter ganhado o valor da intensidade de cor do usuário,
+                // capturado no momento em que o HDR foi ligado: precisa ser guardado
+                entry.original = p.original.clone();
+            }
+            if let Some(v) = p.via {
+                // aplicamos a intensidade de cor => passa a ser um valor nosso; ao desfazer,
+                // o usuário volta a ser dono dele
+                if v == Some(Via::Gamut) {
+                    self.gamut_altered.insert(name.clone());
+                } else if p.level.is_some() {
+                    self.gamut_altered.remove(&name);
+                }
+                entry.via = v;
             }
             if let Some(s) = p.saved_mode {
                 entry.saved_mode = s;
@@ -370,10 +460,15 @@ impl Engine {
                 if level <= LEVEL_NEUTRAL { None } else { entry.profile.as_deref() },
             );
             if level <= LEVEL_NEUTRAL && !has_mode {
+                // devolvemos tudo ao usuário (o neutro desfaz o método aplicado)
+                self.gamut_altered.remove(&name);
                 self.touched.remove(&name);
             }
         }
         self.persist_originals();
+        let mut sig: Vec<_> = outs.iter().map(|o| (o.name.clone(), o.hdr, o.wcg)).collect();
+        sig.sort();
+        self.display_sig = sig;
         Ok(outs)
     }
 
@@ -382,7 +477,7 @@ impl Engine {
         let active: HashMap<&String, &ColorState> = self
             .touched
             .iter()
-            .filter(|(_, t)| t.level != LEVEL_NEUTRAL)
+            .filter(|(_, t)| t.level != LEVEL_NEUTRAL || t.via.is_some())
             .map(|(n, t)| (n, &t.original))
             .collect();
         if active.is_empty() {
@@ -405,7 +500,7 @@ impl Engine {
         let mut args = Vec::new();
         for (name, t) in &self.touched {
             if t.level != LEVEL_NEUTRAL {
-                args.extend(kscreen::restore_args(name, &t.original));
+                args.extend(kscreen::undo_args(name, &t.original, t.via.unwrap_or(Via::Icc)));
             }
             if let Some(id) = &t.saved_mode {
                 args.push(format!("output.{name}.mode.{id}"));
@@ -418,6 +513,7 @@ impl Engine {
             kscreen::cleanup_profiles(name, None);
         }
         self.touched.clear();
+        self.gamut_altered.clear();
         self.persist_originals();
         self.last_key = None;
     }
@@ -438,6 +534,14 @@ impl Engine {
                         if t.level == STALE_LEVEL { LEVEL_NEUTRAL } else { t.level }
                     }),
                     primary: o.primary,
+                    via: o.via().map(|v| match v {
+                        Via::Icc => "icc".to_string(),
+                        Via::Gamut => "gamut".to_string(),
+                    }),
+                    unsupported: match o.method() {
+                        Method::Unsupported(why) => Some(why.to_string()),
+                        Method::Use(_) => None,
+                    },
                 })
                 .collect();
         }
