@@ -1,6 +1,6 @@
 # Changelog
 
-## Não lançado
+## 0.1.4
 
 - **Correção:** se o programa fosse encerrado de forma brusca (queda, `kill`) exatamente entre
   alterar a "intensidade de cor" do monitor e gravar o valor original em disco, o próximo início
