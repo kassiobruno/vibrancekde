@@ -1,6 +1,6 @@
 # Changelog
 
-## Não lançado
+## 0.1.3
 
 - **HDR:** com o HDR do KDE ligado a saturação não funcionava, porque o KWin ignora o perfil ICC do
   modo SDR e usa um par de propriedades separado para HDR. Agora, com o HDR ligado, o vibrance usa a
